@@ -558,3 +558,220 @@ The Stage 2 metadata should be referenced by Stage 3 to preserve the relationshi
 
 *Implementation Status:* The Stage 2 transformation logger is implemented. The Stage 3 load logger, load metadata storage, database integration, and automated lineage between transformation and loading remain proposed and unimplemented.
 
+## 7. Log Retention, Rejected Data, and Access
+
+This section defines the proposed retention, storage, access, archiving, and deletion rules for Stage 3 load logs and rejected records.
+
+All policies below are *proposed and pending group approval*. No Stage 3 database loader or retention-management process has been implemented.
+
+### 7.1 Log Retention
+
+Load logs must be retained to support monitoring, troubleshooting, auditing, data lineage, and recovery of failed batches.
+
+| Log Type | Proposed Storage Location | Retention Period | Justification |
+|---|---|---|---|
+| Operational load logs | logs/loading/load_log.jsonl | Pending approval | Used for monitoring load execution, identifying errors, and troubleshooting failed batches |
+| Audit records | Approved audit storage location (pending) | Pending approval | Used to trace load activities, batch outcomes, and changes to target data |
+
+Operational logs should contain the load metadata defined in Section 6, including run IDs, batch IDs, timestamps, record counts, validation results, and load status.
+
+Audit records may require a longer retention period than operational logs, depending on organizational and academic project requirements.
+
+*Retention Status:* Not implemented. Retention periods and the final audit storage location require group approval.
+
+### 7.2 Rejected Data Management
+
+Records rejected during Stage 3 loading must be preserved separately from successfully loaded records.
+
+| Item | Proposed Specification |
+|---|---|
+| Storage Location | data/rejected/loading/ |
+| File Naming | {batch_id}_{table_name}_rejected.parquet |
+| Identification | Each rejected record should retain its source batch ID and target table reference |
+| Rejection Details | Record the rejection reason, error code, and relevant validation failure |
+| Retention | Pending approval |
+
+Rejected records include records that the target database does not accept because of constraint violations, invalid target values, or other load-related failures.
+
+Stage 3 rejected records must be distinguished from records already quarantined during Stage 2 transformation. Stage 3 must not reprocess or re-clean the original transformation outputs.
+
+Rejected records must remain available for investigation and recovery. They must not be silently discarded or included in successful load counts.
+
+*Implementation Status:* Proposed only. No Stage 3 rejected-record storage or recovery mechanism currently exists.
+
+### 7.3 Access Permissions
+
+Access to load logs, rejected records, and target data should follow the principle of least privilege.
+
+| Role | Read Access | Write Access | Delete Access |
+|---|---|---|---|
+| Data Engineer / Pipeline Operator | Load logs, rejected records, and load outputs | Execute approved loads and write operational logs | Only through an approved retention or maintenance process |
+| Project Members / Analysts | Approved load reports and authorized datasets | No direct modification of load logs or rejected records | No |
+| Database Administrator | Target database and approved operational records | Database administration and recovery operations | Subject to approved retention and backup policies |
+
+Database credentials, passwords, API keys, and other secrets must never be stored in Markdown documentation, log files, or rejected-data files.
+
+The actual database account and role privileges will be documented after the target DBMS and access policy are approved.
+
+### 7.4 Archiving and Deletion Rules
+
+The following rules are proposed:
+
+1. Operational logs should be archived before removal when they are no longer needed for routine monitoring.
+2. Audit records should be retained according to the approved audit-retention policy.
+3. Rejected records must not be deleted while their related batch is under investigation or recovery.
+4. Records must not be deleted before their approved retention period expires.
+5. Deletion must be performed through an authorized maintenance process.
+6. The deletion process should record the affected files or records, deletion date, and responsible operator.
+
+If a batch is still under investigation, audit, or recovery, its associated logs and rejected records must be retained even if the normal retention period has expired.
+
+*Implementation Status:* Archiving, scheduled deletion, and retention enforcement are not implemented.
+
+### 7.5 Target Database Backup
+
+Before major loads or operations that replace existing target data, a backup or snapshot should be considered.
+
+| Backup Item | Proposed Rule |
+|---|---|
+| Backup Scope | Target tables affected by the load |
+| Backup Timing | Before major full reloads or destructive operations |
+| Backup Location | Approved database backup location (pending) |
+| Recovery Purpose | Restore the previous target state if a load causes data loss or inconsistency |
+| Backup Frequency | Based on the approved load schedule and recovery requirements |
+
+For full reload operations, a backup or recoverable snapshot is particularly important because existing target data may be replaced.
+
+The backup mechanism depends on the selected target DBMS and must be finalized after the database platform is approved.
+
+*Implementation Status:* Not implemented. Backup procedures and recovery objectives are pending approval.
+
+---
+
+## 8. Load Acceptance, Rollback, and Completion Rules
+
+This section defines how Stage 3 determines whether a batch is accepted, requires manual review, or must be rejected.
+
+All acceptance and recovery rules below are *proposed and not yet implemented*.
+
+### 8.1 Automatic Approval
+
+A batch may be automatically approved only when all required critical validation checks pass.
+
+| Validation Condition | Acceptance Criteria | Pipeline Action | Decision Type |
+|---|---|---|---|
+| Pre-load validation | All critical pre-load checks pass | Allow loading to proceed | Automatic |
+| Target table loading | All required target tables finish loading successfully | Continue to post-load validation | Automatic |
+| Record reconciliation | Records Received = Records Loaded + Records Rejected | Mark reconciliation as passed | Automatic |
+| Primary key validation | No duplicate primary keys exist | Accept key validation | Automatic |
+| Referential integrity | All required foreign-key relationships are valid | Accept relationship validation | Automatic |
+| Required columns | No prohibited NULL values exist | Accept completeness validation | Automatic |
+| Post-load validation | All critical post-load checks pass | Mark the batch as APPROVED | Automatic |
+
+When all critical checks pass and the required reconciliation is satisfied, the batch may be marked as APPROVED and made available to authorized downstream users.
+
+### 8.2 Manual Review
+
+A batch must be held for manual review when it has warnings that do not immediately require rejection but need investigation.
+
+| Condition | Acceptance Criteria | Pipeline Action | Decision Type |
+|---|---|---|---|
+| Non-critical validation warning | One or more non-critical checks produce warnings | Hold publication and notify the responsible operator | Manual |
+| Unexpected but explainable record differences | Difference is investigated and supported by approved rules | Review reconciliation results | Manual |
+| Target performance issue | Load succeeds but exceeds the expected execution time | Review execution logs and performance | Manual |
+| Unusual rejected-record volume | Rejection count requires investigation | Review rejected records and error details | Manual |
+
+The responsible Data Engineer or authorized project member must review the warnings and determine whether the batch can be accepted.
+
+A batch under manual review must not be treated as fully approved until the review is completed and recorded.
+
+*Note:* No numerical tolerance for record differences or warning thresholds has been approved. These must be defined by the group before implementation.
+
+### 8.3 Rejection or Failure
+
+A batch must be rejected when a critical validation check fails or the target data cannot be confirmed as complete and consistent.
+
+| Failure Condition | Required Action | Decision Type |
+|---|---|---|
+| Target database connection fails | Stop the load before writing data | Automatic |
+| Critical schema mismatch | Reject the batch and record the error | Automatic |
+| Duplicate batch detected | Stop the load to prevent duplicate processing | Automatic |
+| Primary key or foreign-key violation | Roll back the affected transaction and reject the batch | Automatic |
+| Record reconciliation fails | Reject the batch and investigate the difference | Automatic |
+| Unrecoverable database error | Stop loading and notify the responsible operator | Automatic |
+| Repeated load failure | Escalate to the responsible Data Engineer for investigation | Manual |
+
+*Rollback Rules:*
+
+1. If loading is performed within a database transaction, a failed load must be rolled back so that partial changes are not retained.
+2. If the transaction has already been committed, recovery must follow the approved backup, snapshot, or batch-specific restoration procedure.
+3. Failed batches must retain their associated logs and rejected records for investigation.
+4. Stage 2 input Parquet files must remain unchanged during Stage 3 recovery.
+5. A corrected batch may be rerun only after the cause of failure has been addressed and the input handover has been verified again.
+
+*Retry Policy:*
+
+- Maximum retry attempts: Pending approval.
+- Wait time between retries: Pending approval.
+- Retry eligibility: Only recoverable failures should be retried.
+- Repeated failures must stop automatic retries and require operator investigation.
+
+### 8.4 Completion and Handover
+
+A batch is considered complete only after its loading process and required validation checks have finished successfully.
+
+| Completion Item | Required Information |
+|---|---|
+| Final Load Status | APPROVED, MANUAL REVIEW, or REJECTED |
+| Batch ID | Identifier of the loaded batch |
+| Pipeline Run ID | Unique identifier of the Stage 3 execution |
+| Transformation Run ID | Identifier linking the load to Stage 2 |
+| Target Tables | Names of the successfully loaded tables |
+| Record Counts | Records received, inserted, updated, and rejected |
+| Validation Results | Pre-load and post-load validation outcomes |
+| Error Information | Error codes and messages, if applicable |
+| Completion Timestamp | Date and time when the load finished |
+
+After approval, the pipeline operator should provide a completion report containing the final status, record counts, validation results, and target tables made available for use.
+
+Authorized downstream users or project members should be notified when the batch is approved and the loaded data is ready for reporting, dashboards, or analysis.
+
+A batch under MANUAL REVIEW or REJECTED status must not be announced as successfully completed.
+
+*Implementation Status:* The acceptance, rollback, retry, notification, and handover procedures are proposed and have not yet been implemented.
+
+---
+
+## 9. Common Load Problems and Mitigation
+
+The following table identifies realistic problems that may occur in the proposed Stage 3 batch-loading process.
+
+Because the target DBMS has not yet been finalized, the problems are described in a database-independent manner and should be adjusted to the selected database platform.
+
+| Problem | Possible Cause | Impact on the Load Process | Proposed Solution or Mitigation |
+|---|---|---|---|
+| Duplicate rows after a rerun | The same batch is loaded more than once without checking its batch ID or using idempotent write logic | Duplicate records may appear in target tables and inflate analytical totals | Check the batch ID before loading. Use approved upsert logic or delete-by-batch-ID followed by reload where appropriate |
+| Foreign key violation | A child table is loaded before its referenced parent table, or the referenced record does not exist | The database may reject records or leave the batch incomplete | Load parent tables before dependent tables. Validate foreign-key references before writing child records |
+| Partial load after a crash | The process stops unexpectedly before all target tables finish loading | Target tables may contain incomplete or inconsistent data | Use database transactions where supported. Roll back failed transactions and apply the approved recovery procedure |
+| Schema mismatch | The Stage 2 Parquet schema differs from the expected target table structure | Inserts or updates may fail because of missing columns, incompatible data types, or unexpected fields | Validate the input and target schemas before loading. Reject the batch when a critical contract mismatch is detected |
+| Load runs too long | Large record volumes, inefficient insert operations, or unnecessary database overhead | Delayed availability of data for reports and analysis | Use bulk-loading operations or batch inserts when supported. Review indexes and query performance |
+| Target database connection failure | Network interruption, unavailable database service, or invalid connection configuration | Loading cannot begin or may stop during execution | Check database availability and connection settings. Retry only recoverable failures according to the approved retry policy |
+| Target table locked by other operations | The load overlaps with queries, maintenance, or other write operations | Load delays, lock waits, or transaction timeouts | Coordinate the loading schedule, avoid conflicting operations, and consider staging tables where supported |
+| Insufficient target storage | The database does not have enough available storage for the incoming batch | Inserts or full reload operations may fail | Check available storage before loading and arrange sufficient capacity before retrying |
+| Unexpected rejected-record volume | Incoming records violate target constraints or contain values incompatible with the target schema | Fewer records are loaded than expected, affecting reconciliation | Preserve rejected records, inspect rejection reasons, and report the issue for investigation without re-cleaning or modifying Stage 2 outputs |
+| Failure during full reload | The target table is cleared or replaced but the new batch fails before completion | Previously available target data may become unavailable | Use a transaction, backup, or staging-and-swap approach where supported. Restore the previous valid target state if recovery is necessary |
+
+### 9.1 General Error Handling Rules
+
+The following rules should apply to all Stage 3 load failures:
+
+1. Record the failure in the load metadata and operational log.
+2. Preserve the associated batch ID, pipeline run ID, and transformation run ID for traceability.
+3. Preserve rejected records and relevant error details for investigation.
+4. Stop the affected load when a critical failure occurs.
+5. Roll back uncommitted changes whenever possible.
+6. Retry only after the cause of the failure has been addressed.
+7. Verify reconciliation and post-load validation before approving a recovered batch.
+8. Do not modify, re-extract, or re-transform Stage 2 input files during Stage 3 recovery.
+
+*Implementation Status:* These mitigations are proposed operational guidelines. Their implementation depends on the selected target DBMS, approved load strategy, and finalized recovery policies.
