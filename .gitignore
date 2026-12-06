@@ -1,6 +1,19 @@
+# Environment and secrets
 .env
+.env.*
+
+# Python
 __pycache__/
 *.pyc
 .venv/
-logs/*.jsonl
+
+# Runtime logs
+logs/**/*.jsonl
+
+# Generated raw extraction data
 data/raw/*.parquet
+
+# Generated sample demonstration artifacts
+data/sample_staging/
+data/sample_output/
+data/dummy_threshold/

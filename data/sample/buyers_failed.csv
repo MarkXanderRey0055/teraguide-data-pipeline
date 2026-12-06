@@ -1,0 +1,4 @@
+_id,userId,__v,budgetMax,budgetMin,createdAt,intendedUse,landType,location,minLotSize,updatedAt
+BUY-F001,,0,5000000,2500000,2026-11-04T08:00:00.000000,Residential,Residential Lot,Taguig,100,2026-11-13T09:30:00.000000
+BUY-F002,USER-F002,0,7500000,4000000,2026-11-05T10:15:00.000000,Investment,Condominium,Makati,60,2026-11-14T11:45:00.000000
+BUY-F002,USER-F003,0,6000000,3000000,2026-11-06T07:20:00.000000,Residential,House,Pasig,120,2026-11-15T13:10:00.000000

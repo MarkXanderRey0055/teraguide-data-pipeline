@@ -1,0 +1,3 @@
+_id,name,owner,location,type,price,status,lat,lng,lotSize,documents,createdAt,updatedAt,__v,images,pricePerSqm,size
+PROP-F001,Missing Location Property,OWNER-F001,,Residential Lot,3500000,Available,14.5176,121.0509,150,[],2026-11-04T08:00:00Z,2026-11-13T09:30:00Z,0,[],23333,150
+PROP-F002,Invalid Price Property,OWNER-F002,Pasig,House,not_a_number,Available,14.5764,121.0851,120,[],2026-11-05T10:15:00Z,2026-11-14T11:45:00Z,0,[],48333,120

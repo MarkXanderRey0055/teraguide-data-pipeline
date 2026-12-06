@@ -2,25 +2,24 @@
 
 ## Purpose and Scope
 
-This document defines the **Stage 3: Data Load** specification for the TerraGuide data pipeline. The goal of Stage 3 is to load validated, transformed datasets handed over from Stage 2 (Data Transformation) into a target database or data warehouse so that loaded data is complete, accurate, traceable, and ready for reporting, dashboards, or analysis.
+This document defines the **Stage 3: Data Load** specification and implemented CSV loading behavior for the TerraGuide data pipeline. The goal of Stage 3 is to load the validated, transformed datasets handed over from Stage 2 (Data Transformation) into the selected Stage 3 target storage, verify that exported data is complete and accurate, enforce the batch-wide 0.5% data-quality gate, and record structured load metadata for traceability.
 
-This pipeline is **batch only**. Data is intended to be loaded in bounded batches; streaming, micro-batch, and real-time loading are out of scope. Stage 3 must consume **only** the data handed over from Stage 2 and must not perform source extraction, data cleaning, standardization, or new business transformations.
+This pipeline is **batch only**. Data is loaded in bounded batches; streaming, micro-batch, and real-time loading are out of scope. Stage 3 consumes **only** the processed Parquet outputs handed over from Stage 2 (`data/processed/`) and never connects to MongoDB Atlas, reads from `data/raw/`, or performs new extraction, data cleaning, standardization, or business transformations.
 
-> **Document Scope Note (Member 1):** This document currently covers **Sections 1–3** of Stage 3 (`1. Load Source and Target Specification`, `2. Target Tables and Column Specification`, and `3. Load Strategy and Rules`). Sections 4–9 (`4. Pre-Load Validation Checks`, `5. Post-Load Validation and Reconciliation`, `6. Load Metadata and Log Specification`, `7. Log Retention, Rejected Data, and Access`, `8. Load Acceptance, Rollback, and Completion Rules`, and `9. Common Load Problems and Mitigation`) are assigned to other group members and are being prepared separately.
+The project group has selected **CSV file storage (`data/loaded/{dataset_name}.csv`)** as the Stage 3 target storage format rather than a relational database server.
 
 ---
 
 ## Implementation Status Note
 
-To avoid confusing planned Stage 3 behavior with existing repository code, this document distinguishes three states throughout:
+To distinguish implemented repository behavior from proposed operational policies and database-specific rubric concepts, this document uses the following statuses consistently across Sections 1–10:
 
 | Status | Meaning |
 |---|---|
-| **Implemented (Stage 1 / Stage 2)** | Exists and is verified in the repository (`src/transform.py`, `src/transform_validation.py`, `src/transform_logger.py`, `src/transform_business.py`, `docs/transformation/data_transformation.md`). |
-| **Proposed (Stage 3 Design)** | Recommended Stage 3 design based on `lab-5.pdf` and the verified Stage 2 data contract; **not yet implemented** in code. |
-| **Pending Group Decision** | Design or infrastructure choice not yet decided or approved by the project group. |
-
-Database loading is **not implemented** in the current repository. No load scripts, database drivers, target schemas, or SQL migration files exist.
+| **Implemented (Stage 1 / Stage 2)** | Verified extraction and transformation modules (`src/extract.py`, `src/transform.py`, `src/transform_validation.py`, `src/transform_logger.py`, `src/transform_business.py`). |
+| **Implemented (Stage 3 CSV Loader & 0.5% Quality Gate)** | Implemented and tested in `src/load.py`, `src/load_validation.py`, `src/load_logger.py`, `src/quality_gate.py`, `src/sample_demo.py`, `src/dummy_threshold_data.py`, `tests/test_load.py`, `tests/test_quality_gate.py`, and `tests/test_sample_demo.py`. |
+| **Not Applicable to CSV (Adapted in Tests)** | Relational database features from `lab-5.pdf` (live DBMS connections, SQL DDL constraints, multi-table ACID transactions) that do not literally exist in flat CSV files; adapted and tested via `CSVStorageAdapter` and `MockTransactionalStorageAdapter`. |
+| **Proposed / Pending Policy** | Operational governance policies (such as automated scheduling, log retention periods, manual review sign-off workflows, automatic retries, or target backups) not yet automated in code. |
 
 ---
 
@@ -28,750 +27,430 @@ Database loading is **not implemented** in the current repository. No load scrip
 
 ### 1.1 Load Input
 
-Stage 3 consumes only the transformed Parquet outputs handed over by Stage 2, as defined in `docs/transformation/data_transformation.md`, `src/transform.py`, and `src/transform_business.py`. Stage 3 does not read from MongoDB Atlas or directly modify Stage 1 raw files in `data/raw/`.
+Stage 3 reads only the deterministic Stage 2 processed Parquet files from `data/processed/`:
 
-| Logical Dataset | Stage 2 Producer | Format & Compression | Repository Handover Path | Observed Snapshot Volume (`20261019T020004Z`) | Stage 3 Load Eligibility |
+| Dataset Name | Stage 2 Producer | Input Format | Stage 2 Handover Path | Required / Optional in Stage 3 | Observed Snapshot Volume (`20261019T020004Z`) |
 |---|---|---|---|---|---|
-| `property_listings` | `src/transform.py` (Issue #4) | Apache Parquet (Snappy) | `data/processed/property_listings.parquet` | 12 rows, 17 columns | Eligible (lossless Stage 2 output) |
-| `buyer_listings` | `src/transform.py` (Issue #4) | Apache Parquet (Snappy) | `data/processed/buyer_listings.parquet` | 12 rows, 11 columns | Eligible (lossless Stage 2 output) |
-| `transaction_listings` | `src/transform.py` (Issue #4) | Apache Parquet (Snappy) | `data/processed/transaction_listings.parquet` | 3 rows, 11 columns | Eligible (lossless Stage 2 output) |
-| `integrated_transactions` | `src/transform_business.py` (Approved B-01) | Apache Parquet (Snappy) | `data/processed/integrated_transactions.parquet` | 3 matched rows, 29 columns | Eligible (approved B-01 integrated output) |
+| `property_listings` | `src/transform.py` (Issue #4) | Apache Parquet (Snappy) | `data/processed/property_listings.parquet` | Required base dataset | 12 rows, 17 columns |
+| `buyer_listings` | `src/transform.py` (Issue #4) | Apache Parquet (Snappy) | `data/processed/buyer_listings.parquet` | Required base dataset | 12 rows, 11 columns |
+| `transaction_listings` | `src/transform.py` (Issue #4) | Apache Parquet (Snappy) | `data/processed/transaction_listings.parquet` | Required base dataset | 3 rows, 11 columns |
+| `integrated_transactions` | `src/transform_business.py` (Approved B-01) | Apache Parquet (Snappy) | `data/processed/integrated_transactions.parquet` | Loaded automatically when file exists and matches B-01 schema | 3 matched rows, 29 columns |
 
-Stage 2 also produces quarantine files (`data/quarantine/{batch_id}_{dataset}.parquet` for Issue #5 validation and `data/quarantine/{batch_id}_unmatched_transactions.parquet` for B-01 unmatched transactions). Quarantine outputs are **not** loaded into target analytics tables; they remain excluded for data-quality review and audit traceability.
-
-> **Current Repository State:** At the time of writing, `data/processed/`, `data/quarantine/`, and `logs/transformation/` are not materialized on disk in the repository. Only the Stage 1 raw Parquet snapshot (`data/raw/*_20261019T020004Z.parquet`) and `logs/extraction_log.jsonl` are currently present. Stage 2 handover files are produced when the Stage 2 modules are executed.
+Stage 2 quarantine files (`data/quarantine/{batch_id}_{dataset}.parquet` and `data/quarantine/{batch_id}_unmatched_transactions.parquet`) remain excluded from Stage 3 loading. Stage 2 Parquet input files are read-only inputs to Stage 3 and are never modified or renamed by `src/load.py`.
 
 #### Transformation Run ID, Batch ID, and Batch Window
 
-| Metadata Item | Current State in Repository | Handover Limitation / Gap |
+| Metadata Item | Stage 3 Implementation Behavior (`src/load.py` / `src/load_logger.py`) | Handover Limitation / Status |
 |---|---|---|
-| **Stage 1 Extraction `run_id`** | `cab4efa7-5814-464b-9638-6b630744fdd4` in `logs/extraction_log.jsonl` for snapshot `20261019T020004Z` (`extraction_mode: full_snapshot`). | Not automatically propagated into Stage 2 `parent_run_id`. |
-| **Transformation `run_id`** | Supported by `src/transform_logger.py` (caller-supplied or auto-generated UUID). | No persisted `logs/transformation/transformation_log.jsonl` exists in the repository yet; logger is not wired into an orchestrator. |
-| **Transformation `batch_id`** | Required explicitly by `src/transform_validation.py` and `src/transform_business.py`; auto-generated by `src/transform_logger.py` if omitted. | Not embedded as a column inside Stage 2 processed Parquet files or their deterministic filenames (`data/processed/*.parquet`). |
-| **Batch Window** | Not available (`extraction_window_start: null`, `extraction_window_end: null` in `logs/extraction_log.jsonl`). | Stage 1 performs unfiltered full-snapshot extraction; no date-range window is encoded in Stage 1 filenames or Stage 2 logs. |
-| **Handover Approval Status** | Not implemented. | Stage 2 does not emit a formal handover manifest or automated `APPROVED` status gate for Stage 3 to consume. |
+| **Load `load_run_id`** | Implemented: caller-supplied via `--run-id` or auto-generated UUID per load execution. | Recorded in every `logs/loading/load_log.jsonl` entry. |
+| **Transformation `transformation_run_id`** | Implemented: recorded **only** when genuinely supplied (e.g., `--transformation-run-id`); defaults to `null` (`None`). | Never fabricated. Stage 2 Parquet files do not embed `run_id` inside file schemas. |
+| **Transformation `batch_id`** | Implemented: recorded **only** when genuinely supplied (e.g., `--batch-id`); defaults to `null` (`None`). | Never fabricated. Stage 2 deterministic filenames (`data/processed/*.parquet`) do not encode a batch ID. |
+| **Batch Window** | Not available (`extraction_window_start: null`, `extraction_window_end: null` in `logs/extraction_log.jsonl`). | Stage 1 performs full-snapshot extraction; no batch date window is fabricated by Stage 3. |
 
 ### 1.2 Target System
 
-| Attribute | Current Status | Details |
+| Attribute | Status | Details |
 |---|---|---|
-| **Target Name and Purpose** | Proposed | TerraGuide analytics/reporting target database (or data warehouse) intended to serve reporting, dashboards, and analytical queries on properties, buyers, and transactions. |
-| **Database Management System (DBMS)** | **Pending group decision** | Not yet selected or configured. `requirements.txt` currently lists only `pymongo`, `pandas`, `pyarrow`, and `python-dotenv`; no relational or warehouse database driver is installed. |
-| **Target Schema / Database Name** | **Pending group decision** | Target database name and schema name (e.g., `warehouse`, `analytics`, or `staging`) have not been selected by the group. |
+| **Target Storage Type** | **Implemented** | File-based CSV storage (`UTF-8` encoded, comma-delimited files with header row). Not a relational database server. |
+| **Database Management System (DBMS)** | **None (File-Based CSV)** | No PostgreSQL, MySQL, SQLite, or cloud data warehouse server is used. |
+| **Target Directory & File Naming** | **Implemented** | `data/loaded/{dataset_name}.csv` (configurable via `--loaded-dir` or `LOADED_DATA_DIR`). |
+| **Target Output Files** | **Implemented** | `data/loaded/property_listings.csv`, `data/loaded/buyer_listings.csv`, `data/loaded/transaction_listings.csv`, and (when B-01 output is present) `data/loaded/integrated_transactions.csv`. |
 
-No DBMS, server host, or schema name is invented here; these fields must be updated once the group approves the target platform.
+Because CSV is flat file storage rather than a DBMS, relational catalog schemas, server-enforced SQL constraints, and database user roles do not exist at the storage layer. Instead, schema conformance, key uniqueness, referential integrity, batch-wide quality-gate enforcement, and post-write value verification are enforced in Python by `src/quality_gate.py` and `src/load_validation.py` before any CSV file is published.
 
 ### 1.3 Load Method
 
-All Stage 3 loading behavior below is **proposed** and **not yet implemented**.
+- **Implemented Load Technology:** Python (`src/load.py`, `src/load_validation.py`, `src/load_logger.py`, `src/quality_gate.py`) using `pyarrow.parquet` to read Stage 2 Parquet inputs and Python's standard `csv` module + `tempfile` + `os.replace` via `CSVStorageAdapter` to write, verify, and publish target CSV files.
+- **Batch Frequency and Schedule:** **Batch only.** Execution is invoked manually or via CLI after Stage 2 completes. No automated cron or Airflow scheduler is implemented (recurring scheduling remains a proposed future enhancement).
+- **Safe CSV Publication Workflow (`CSVStorageAdapter`):**
+  1. Enforce the 0.5% batch-wide data-quality gate and verify `BatchQualityGateReport` integrity (including SHA-256 fingerprints of the three base Parquet files) before invoking `CSVStorageAdapter`.
+  2. Write the header and formatted rows to a hidden temporary file (`.{dataset_name}.csv.*.tmp`) inside the destination directory (`data/loaded/`).
+  3. Read the temporary CSV file back from disk.
+  4. Verify that the CSV header and column order match the input Parquet schema (`L-CSV-001`) and that the exported row count equals the input row count (`L-REC-001`).
+  5. Verify every cell value across every row using typed deserialization against the Stage 2 Arrow field types (`L-VAL-001`: ISO 8601 timestamp parsing for `timestamp[us]`, `int` conversion for `int64`, `math.isclose` float comparison for `double`, string comparison for `string`, and empty-cell `""` mapping for `null`).
+  6. Atomically publish the verified temporary file to `data/loaded/{dataset_name}.csv` using `os.replace`.
+  7. Remove any temporary `.tmp` file in a `finally` block on both success and failure so no partially written final CSV is ever left behind.
 
-- **Proposed Load Tool / Technology:** A Python batch loading module (e.g., `src/load.py`, not yet created) that reads Stage 2 Parquet files using `pyarrow` / `pandas` and writes to the selected target database using the DBMS-appropriate Python driver and SQL/bulk-load interface. The exact database library and bulk-load utility depend on the pending DBMS selection.
-- **Proposed Batch Frequency and Schedule:** **Batch only.** Neither Stage 1 nor Stage 2 has an implemented scheduler (such as cron or Apache Airflow); currently, pipeline stages are invoked manually from the command line or caller scripts. Proposed Stage 3 execution is manually triggered after Stage 2 transformation and validation complete, with any automated recurring schedule (e.g., daily batch schedule) **pending group decision**.
-- **Proposed Writing Method:** Batch-scoped **bulk insert** (for full-load or staging-table workflows) or **merge/upsert** (for key-based incremental or idempotent loads), executed inside database transactions. Row-by-row autocommit inserts are not recommended as data volume grows. The final writing mechanism depends on the approved DBMS and load strategy in Section 3.
+#### Supported Command-Line Interface (`src/load.py` & `src/sample_demo.py`)
+
+```bash
+# Load all available Stage 2 datasets (enforces 0.5% batch-wide quality gate)
+.venv/bin/python -m src.load
+.venv/bin/python -m src.load --all
+
+# Load a single dataset (still enforces the 0.5% batch-wide quality gate across all 3 base datasets)
+.venv/bin/python -m src.load --dataset property_listings
+.venv/bin/python -m src.load --dataset buyer_listings
+.venv/bin/python -m src.load --dataset transaction_listings
+.venv/bin/python -m src.load --dataset integrated_transactions
+
+# Load with custom paths and explicit run/batch metadata
+.venv/bin/python -m src.load \
+  --processed-dir data/processed \
+  --loaded-dir data/loaded \
+  --log-path logs/loading/load_log.jsonl \
+  --run-id LOAD_20261206_01 \
+  --transformation-run-id TRN_20261206_01 \
+  --batch-id BATCH_20261206
+
+# Isolated sample demonstrations and 0.5% dummy threshold tests (no MongoDB)
+.venv/bin/python -m src.sample_demo --scenario success
+.venv/bin/python -m src.sample_demo --scenario failed
+.venv/bin/python -m src.sample_demo --threshold-test
+```
 
 ### 1.4 Load Scope
 
-#### Intended Datasets and Target Tables
+- **Datasets and Load Order (`discover_datasets_to_load`):**
+  1. `property_listings` (`data/processed/property_listings.parquet` -> `data/loaded/property_listings.csv`)
+  2. `buyer_listings` (`data/processed/buyer_listings.parquet` -> `data/loaded/buyer_listings.csv`)
+  3. `transaction_listings` (`data/processed/transaction_listings.parquet` -> `data/loaded/transaction_listings.csv`)
+  4. `integrated_transactions` (`data/processed/integrated_transactions.parquet` -> `data/loaded/integrated_transactions.csv`, loaded automatically when the Stage 2 B-01 file is present)
+- **Parent-Before-Child Dependency Handling:** When running `load_all`, parent lookup datasets (`property_listings` and `buyer_listings`) are loaded first and passed as reference tables to validate foreign keys on `transaction_listings` (`propertyId -> property_listings._id` and `buyerId -> buyer_listings.userId`) and `integrated_transactions`.
+- **Expected Batch Volume:** Verified baseline volume on snapshot `20261019T020004Z` is 12 rows (`property_listings`), 12 rows (`buyer_listings`), 3 rows (`transaction_listings`), and 3 rows (`integrated_transactions`). Production volume SLAs remain pending group definition.
 
-Stage 2 hands over two categories of processed Parquet files:
-1. The **approved B-01 integrated dataset** (`data/processed/integrated_transactions.parquet`).
-2. The **Issue #4 lossless base datasets** (`data/processed/buyer_listings.parquet`, `data/processed/property_listings.parquet`, and `data/processed/transaction_listings.parquet`).
+### 1.5 Limitations, Assumptions, and Database-Specific Rubric Adaptation
 
-Whether Stage 3 loads **only** the integrated B-01 table (`integrated_transactions`), **only** the three base tables (`buyers`, `properties`, `transactions`), or **both** is **pending group decision**. Section 2 documents all four proposed target tables so the specification aligns with the full Stage 2 output contract.
-
-#### Proposed Loading Order and Dependencies
-
-1. **Parent / Lookup (Dimension) Tables First:** If loading the base tables, `buyers` and `properties` must be loaded before `transactions` (and before `integrated_transactions` if foreign key constraints to those tables are enforced). `buyers` and `properties` have no dependency on each other.
-2. **Child / Fact Tables Second:** `transactions` and/or `integrated_transactions` are loaded only after parent tables succeed. If `integrated_transactions` is loaded standalone without separate dimension tables, it has no internal target-table load dependency.
-
-#### Expected Batch Volume and Processing Window
-
-- **Verified Baseline Volume (Observed Snapshot `20261019T020004Z`):** `buyers` = 12 rows, `properties` = 12 rows, `transactions` = 3 rows, and `integrated_transactions` = 3 matched rows.
-- **Expected Production Volume and SLA Time Window:** **Pending group definition.** The repository does not contain production volume forecasts or a required load completion time window; none are estimated or invented here.
-
-### 1.5 Limitations and Assumptions
-
-- **Strict Stage Boundary:** Stage 3 must consume only Stage 2 handover outputs. It must not query MongoDB Atlas, re-extract source collections, or introduce unapproved data cleaning (`C-01`–`C-05`), standardization (`S-01`–`S-05`), or business rules (`B-02`–`B-04`).
-- **Unapproved Upstream Cleaning/Standardization:** Because `C-01`–`C-05` and `S-01`–`S-05` remain proposed and unimplemented in Stage 2, source nulls observed during Stage 2 profiling (1/12 nulls in five `buyers` preference columns; 2/3 nulls in `transactions.completedAt`) remain present in Stage 2 outputs and must be accommodated by nullable target columns.
-- **Missing Orchestration and Handover Manifest:** Stage 2 does not automatically emit a handover manifest, `batch_window`, or `APPROVED` flag, and `src/transform_business.py` publication is not crash-safe across process or machine interruption. Until automated handover metadata exists, Stage 3 depends on caller-supplied batch context and manual verification of Stage 2 logs/outputs.
-- **Target Infrastructure Constraints Pending:** Storage limits, concurrent query locking during business hours, and indexing/maintenance windows cannot be finalized until the target DBMS and hosting environment are selected.
-- **Database Write Access and Account Role (Pending):** A dedicated least-privilege database account or role for Stage 3 loading has **not** yet been provisioned. Once the target DBMS is selected, the proposed load role should be granted only the permissions required for batch loading (e.g., `INSERT`, `UPDATE`, `DELETE`/`TRUNCATE` on target tables and `SELECT`/`INSERT` on load log tables, without administrative or unrestricted DDL privileges). **No passwords, connection strings, tokens, or secret keys are documented here.**
+- **Strict Stage Boundary:** Stage 3 never imports `pymongo`, never reads `.env` database credentials, never accesses `data/raw/`, and never alters Stage 2 Parquet files or applies unapproved cleaning/standardization rules (`C-01`–`C-05`, `S-01`–`S-05`).
+- **Preserve Nullable Fields:** Observed Stage 2 nulls (e.g., 1/12 records in `buyer_listings` preference columns and 2/3 records in `transaction_listings.completedAt`) are preserved without rejection and serialized as empty CSV cells (`""`).
+- **Publication and Recovery Guarantees (Single-File vs. Multi-File):** Each individual CSV file is published atomically via `os.replace` only after temporary-file verification passes; a failure leaves any pre-existing CSV file for that dataset untouched. However, because the target is a filesystem directory rather than a relational DBMS, **multiple CSV files are published sequentially and are not committed as a single multi-file transaction**.
+- **Adaptation of Database-Specific Requirements (`tests/test_load.py`):**
+  - *Database Connection Error Handling (Rubric Case 4):* Adapted via `CSVStorageAdapter.connect()` and tested with `MockTransactionalStorageAdapter(fail_on_connect=True)` raising `StorageConnectionError`.
+  - *Loading Failure & Rollback (Rubric Case 7):* Adapted via `CSVStorageAdapter.rollback()` removing temporary `.tmp` files and preserving any prior `.csv` file when write, verification, or commit fails.
+  - *Successful Database Insertion (Rubric Case 8):* Adapted via `MockTransactionalStorageAdapter` tracking `connect -> write_temporary -> verify -> commit -> close` across all datasets.
 
 ---
 
 ## 2. Target Tables and Column Specification
 
-The proposed target tables below are derived directly from the verified Stage 2 output contract (`docs/transformation/data_transformation.md` Section 6, `src/transform.py`, and `src/transform_business.py`).
+In Stage 3 CSV storage, each target table is materialized as a deterministic CSV file under `data/loaded/{dataset_name}.csv`. Column names, column order, values, and record counts are preserved 1:1 from the Stage 2 Parquet contract.
 
-- **Data types** reflect the verified Apache Arrow / Parquet physical types produced by Stage 2; exact SQL column types (e.g., `VARCHAR`/`TEXT`, `BIGINT`, `DOUBLE PRECISION`, `TIMESTAMP`) are **pending DBMS selection**.
-- **No columns, surrogate keys, `CHECK` constraints, or default values** are claimed as implemented. All target table structures, database constraints, indexes, and optional load-metadata columns (such as `load_batch_id`) are **proposed** and require group approval.
+### 2.1 Target CSV Dataset Summary
 
-### 2.1 Proposed Target Table Summary
-
-| Table (Proposed) | Type (Proposed) | Primary Key (Proposed) | Foreign Keys (Proposed) | Key Constraints (Proposed) | Purpose |
+| Target CSV File (`data/loaded/`) | Logical Role | Primary Key (Validated by `L-PK-001`) | Reference / Foreign Keys (Validated by `L-UNIQUE-001` & `L-REF-001`) | Application-Enforced Integrity Rules (`src/load_validation.py`) | Purpose |
 |---|---|---|---|---|---|
-| `integrated_transactions` | Fact (Integrated / Denormalized) | `_id` | Optional: `buyerId -> buyers(userId)`, `propertyId -> properties(_id)` (if base tables are also loaded) | `_id NOT NULL, UNIQUE`; `buyerId NOT NULL`; `propertyId NOT NULL`; `buyer_userId NOT NULL` | Primary approved B-01 reporting table combining matched transactions with buyer and property context. |
-| `buyers` | Dimension (Lookup) | `_id` or `userId` (**pending**); FK reference key: `userId` | None | Chosen PK `NOT NULL, UNIQUE`; `userId` must be `NOT NULL, UNIQUE` to support `transactions.buyerId -> buyers.userId` (even if `_id` is PK) | Buyer preference lookup attributes from Issue #4 `buyer_listings.parquet`. |
-| `properties` | Dimension (Lookup) | `_id` | None | `_id NOT NULL, UNIQUE` | Property listing attributes from Issue #4 `property_listings.parquet`. |
-| `transactions` | Fact (Normalized) | `_id` | `buyerId -> buyers(userId)`, `propertyId -> properties(_id)` | `_id NOT NULL, UNIQUE`; `buyerId NOT NULL`; `propertyId NOT NULL` | Normalized transaction records from Issue #4 `transaction_listings.parquet`. |
+| `property_listings.csv` | Dimension / Lookup CSV | `_id` | None | `_id` present, non-null, unique; columns & types match Stage 2 contract | Property listing records exported from `property_listings.parquet`. |
+| `buyer_listings.csv` | Dimension / Lookup CSV | `_id` (FK reference key: `userId`) | None (referenced via `buyer_listings.userId`) | `_id` present, non-null, unique; `userId` present, non-null, unique to support `transactions.buyerId -> buyer_listings.userId` | Buyer preference records exported from `buyer_listings.parquet`. |
+| `transaction_listings.csv` | Fact CSV (Normalized) | `_id` | `buyerId -> buyer_listings.userId`; `propertyId -> property_listings._id` | `_id` present, non-null, unique; `buyerId` and `propertyId` non-null and matched against available parent datasets | Transaction records exported from `transaction_listings.parquet`. |
+| `integrated_transactions.csv` | Fact CSV (Approved B-01 Integrated) | `_id` | `buyerId -> buyer_listings.userId` (`buyerId == buyer_userId`); `propertyId -> property_listings._id` | Exact 29-column B-01 `INTEGRATED_SCHEMA` order and types; `_id` unique; `buyerId`, `propertyId`, `buyer_userId` non-null | Enriched B-01 transaction records exported when `integrated_transactions.parquet` exists. |
 
----
+> **Note on `buyer_listings` Keys:** `_id` is validated as the primary document identifier (`L-PK-001`), while `userId` is validated as a required, non-null, unique foreign-key reference key (`L-UNIQUE-001`) to support the verified Stage 2 B-01 relationship `transactions.buyerId -> buyers.userId`. These checks are enforced in Python by `src/load_validation.py` rather than by SQL DDL constraints.
 
-### 2.2 Table Specification: `integrated_transactions` (Primary B-01 Output)
+### 2.2 `data/loaded/integrated_transactions.csv` (Approved B-01 Output — 29 Columns)
 
-- **Table Name:** `integrated_transactions` *(Proposed)*
-- **Table Type:** Fact / Integrated Reporting Table *(Proposed)*
-- **Source Handover File:** `data/processed/integrated_transactions.parquet` (Approved B-01 output; exactly 29 columns in fixed schema order verified by `INTEGRATED_SCHEMA` in `src/transform_business.py`)
-- **Purpose:** Stores one denormalized row per matched transaction enriched with deduplicated buyer preference and property listing attributes for analytics and reporting.
-- **Primary Key / Surrogate Key:** Proposed natural primary key `_id` (verified unique and non-null in Stage 2 snapshot). No surrogate key is generated by Stage 2; surrogate key adoption is **pending**.
-- **Foreign Keys and Relationships:** Logical relationships verified by Stage 2 B-01 inner joins: `buyerId -> buyers.userId` (also projected as `buyer_userId`) and `propertyId -> properties._id`. Database-level FK enforcement is proposed only if `buyers` and `properties` tables are also loaded.
-- **Constraints:**
-  - *Verified in Stage 2 output:* `_id`, `buyerId`, `propertyId`, `buyer_userId` are non-null for all matched rows; `completedAt`, `buyer_budgetMin`, `buyer_budgetMax`, `buyer_intendedUse`, `buyer_landType`, and `buyer_location` contain observed nulls and remain nullable.
-  - *Proposed database constraints:* `PRIMARY KEY (_id)` (`NOT NULL`, `UNIQUE`); `NOT NULL` on `buyerId`, `propertyId`, and `buyer_userId`. No `CHECK` constraints (such as `amount >= 0`) or default values are proposed as enforced because cleaning/standardization rules `C-01`, `C-03`, and `S-05` are unapproved.
-- **Indexes / Partitions:** Proposed primary key index on `_id`; optional proposed indexes on `buyerId`, `propertyId`, `status`, `completedAt`, and `updatedAt` depending on query patterns. Partitioning is not proposed at the observed volume (3 rows) and remains **pending** DBMS selection and volume growth.
-- **Load-Dependent Columns:**
-  - *Match key (proposed):* `_id`
-  - *Batch ID column (proposed):* `load_batch_id` *(not present in Stage 2 Parquet output; proposed load-stage metadata column if batch-scoped delete/lineage is stored in-table — pending approval)*
-  - *SCD Type 2 history columns:* Not applicable (transaction fact grain; not present in Stage 2 output).
-- **Reason for Inclusion:** Direct target for the only approved Stage 2 business integration contract (B-01), providing verified buyer and property context per transaction without requiring Stage 3 joins.
+Exported when `data/processed/integrated_transactions.parquet` exists. `src/load_validation.py` enforces exact conformance with the 29-column `INTEGRATED_SCHEMA`:
 
-#### Relevant Columns (`integrated_transactions`)
-
-| Column Name | Stage 2 Physical Type | Key / Role | Nullability (Observed / Proposed) | Description / Source Group |
+| Column Order & Name | Stage 2 Arrow Type | CSV Serialization | Key / Validation Role | Nullability in Stage 3 |
 |---|---|---|---|---|
-| `_id` | `string` | Proposed PK & Match Key | `NOT NULL` (Proposed) | Unique transaction identifier (Transaction field). |
-| `buyerId` | `string` | Logical FK (`buyers.userId`) | `NOT NULL` (Proposed) | Buyer reference on the transaction (Transaction field). |
-| `propertyId` | `string` | Logical FK (`properties._id`) | `NOT NULL` (Proposed) | Property reference on the transaction (Transaction field). |
-| `amount` | `double` | Measure | Nullable (Observed non-null) | Transaction amount (Transaction field). |
-| `status` | `string` | Attribute | Nullable (Observed non-null) | Transaction status (Transaction field). |
-| `notes` | `string` | Attribute | Nullable | Transaction notes (Transaction field). |
-| `createdBy` | `string` | Attribute | Nullable | Creator identifier (Transaction field). |
-| `completedAt` | `timestamp[us]` | Event Timestamp | Nullable (2/3 nulls observed) | Transaction completion timestamp (Transaction field). |
-| `createdAt` | `timestamp[us]` | Audit Timestamp | Nullable | Transaction creation timestamp (Transaction field). |
-| `updatedAt` | `timestamp[us]` | Audit Timestamp | Nullable | Transaction last-update timestamp (Transaction field). |
-| `__v` | `int64` | Source Metadata | Nullable | MongoDB document version key retained by B-01 schema. |
-| `buyer_userId` | `string` | Matched Lookup Key | `NOT NULL` (Proposed) | Matched buyer `userId` (Buyer context). |
-| `buyer_budgetMin` | `int64` | Attribute | Nullable (1/12 nulls observed in source) | Buyer minimum budget (Buyer context). |
-| `buyer_budgetMax` | `int64` | Attribute | Nullable (1/12 nulls observed in source) | Buyer maximum budget (Buyer context). |
-| `buyer_intendedUse` | `string` | Attribute | Nullable (1/12 nulls observed in source) | Buyer intended land/property use (Buyer context). |
-| `buyer_landType` | `string` | Attribute | Nullable (1/12 nulls observed in source) | Buyer preferred land type (Buyer context). |
-| `buyer_location` | `string` | Attribute | Nullable (1/12 nulls observed in source) | Buyer preferred location (Buyer context). |
-| `buyer_minLotSize` | `int64` | Attribute | Nullable | Buyer minimum lot size preference (Buyer context). |
-| `property_name` | `string` | Attribute | Nullable | Property name (Property context). |
-| `property_owner` | `string` | Attribute | Nullable | Property owner identifier/name (Property context). |
-| `property_location` | `string` | Attribute | Nullable | Property location (Property context). |
-| `property_type` | `string` | Attribute | Nullable | Property type (Property context). |
-| `property_price` | `int64` | Measure | Nullable | Listed property price (Property context). |
-| `property_status` | `string` | Attribute | Nullable | Property listing status (Property context). |
-| `property_lat` | `double` | Attribute | Nullable | Property latitude coordinate (Property context). |
-| `property_lng` | `double` | Attribute | Nullable | Property longitude coordinate (Property context). |
-| `property_lotSize` | `int64` | Measure | Nullable | Property lot size (Property context). |
-| `property_pricePerSqm` | `int64` | Measure | Nullable | Property price per square meter (Property context). |
-| `property_size` | `int64` | Measure | Nullable | Property size (Property context). |
+| 1. `_id` | `string` | String | Primary Key & Match Key (`L-PK-001`) | Required non-null, unique |
+| 2. `buyerId` | `string` | String | Foreign Key (`buyer_listings.userId`, `L-REQ-001`, `L-REF-001`) | Required non-null (`buyerId == buyer_userId`) |
+| 3. `propertyId` | `string` | String | Foreign Key (`property_listings._id`, `L-REQ-001`, `L-REF-001`) | Required non-null |
+| 4. `amount` | `double` | Decimal string | Measure | Nullable (preserved) |
+| 5. `status` | `string` | String | Attribute | Nullable (preserved) |
+| 6. `notes` | `string` | String | Attribute | Nullable (preserved) |
+| 7. `createdBy` | `string` | String | Attribute | Nullable (preserved) |
+| 8. `completedAt` | `timestamp[us]` | ISO 8601 timestamp or `""` | Event Timestamp | Nullable (2/3 nulls preserved) |
+| 9. `createdAt` | `timestamp[us]` | ISO 8601 timestamp or `""` | Audit Timestamp | Nullable (preserved) |
+| 10. `updatedAt` | `timestamp[us]` | ISO 8601 timestamp or `""` | Audit Timestamp | Nullable (preserved) |
+| 11. `__v` | `int64` | Integer string | Source Metadata | Nullable (preserved) |
+| 12. `buyer_userId` | `string` | String | Matched Buyer Key (`L-REQ-001`) | Required non-null |
+| 13–18. `buyer_budgetMin`, `buyer_budgetMax`, `buyer_intendedUse`, `buyer_landType`, `buyer_location`, `buyer_minLotSize` | `int64` / `string` | Integer/String or `""` | Buyer Context Attributes | Nullable (observed nulls preserved) |
+| 19–29. `property_name`, `property_owner`, `property_location`, `property_type`, `property_price`, `property_status`, `property_lat`, `property_lng`, `property_lotSize`, `property_pricePerSqm`, `property_size` | `string` / `int64` / `double` | String/Number or `""` | Property Context Attributes | Nullable (preserved) |
 
-*(All 29 columns of `INTEGRATED_SCHEMA` are listed above because B-01 enforces this exact 29-column output contract. Proposed load-stage metadata columns such as `load_batch_id` are not part of the Stage 2 Parquet schema and remain pending approval.)*
+### 2.3 Base CSV Outputs (`property_listings.csv`, `buyer_listings.csv`, `transaction_listings.csv`)
 
----
-
-### 2.3 Table Specification: `buyers` (Proposed Dimension from Issue #4)
-
-- **Table Name:** `buyers` *(Proposed; inclusion alongside `integrated_transactions` is pending group decision)*
-- **Table Type:** Dimension / Lookup Table *(Proposed)*
-- **Source Handover File:** `data/processed/buyer_listings.parquet` (11 columns in observed snapshot)
-- **Purpose:** Stores buyer preference records independently of transactions to support buyer-level analytics and parent lookup integrity.
-- **Primary Key / Surrogate Key:** The final **primary key** selection between `_id` (MongoDB document identifier, verified 12/12 non-null and unique) and `userId` (verified 12/12 non-null and unique) remains **pending group approval**. Distinct from the primary key choice, `userId` is the required **foreign key reference key** for the verified Stage 2 B-01 relationship (`transactions.buyerId -> buyers.userId`). Because `userId` is referenced by `transactions.buyerId`, `userId` must carry a proposed `UNIQUE` (and `NOT NULL`) constraint; even if `_id` is selected as the primary key, `userId` must still have a proposed `UNIQUE` constraint to support the B-01 foreign key relationship. No database constraint is currently implemented, and no surrogate key is generated by Stage 2.
-- **Foreign Keys and Relationships:** None (parent table referenced via the Stage 2 B-01 relationship `transactions.buyerId -> buyers.userId`, where `userId` serves as the foreign key reference key).
-- **Constraints:** Proposed `PRIMARY KEY` (`NOT NULL`, `UNIQUE`) on the selected primary key (`_id` or `userId`, pending). Regardless of which column is selected as the primary key, `userId` must have a proposed `NOT NULL` and `UNIQUE` constraint to serve as the referenced foreign key target for `transactions.buyerId -> buyers.userId`. None of these database constraints are currently implemented. `budgetMin`, `budgetMax`, `intendedUse`, `landType`, and `location` must remain nullable (1/12 nulls observed in snapshot). No `CHECK` constraints or defaults are approved.
-- **Indexes / Partitions:** Proposed unique index on `userId` (required as the foreign key reference key, even if `_id` is the primary key) and on `_id` if not the primary key. Partitioning not applicable at current volume.
-- **Load-Dependent Columns:**
-  - *Match key (proposed):* `userId` (B-01 foreign key reference key) or `_id` *(pending primary key approval)*
-  - *Batch ID column (proposed):* `load_batch_id` *(not in Stage 2 output; pending approval)*
-  - *SCD Type 2 history columns:* Not implemented; pending SCD decision in Section 3.
-- **Reason for Inclusion:** Supports standalone buyer preference analysis (including buyers with no transactions) and acts as a parent dimension if normalized loading is approved.
-
-#### Relevant Columns (`buyers`)
-
-| Column Name | Stage 2 Physical Type | Key / Role | Nullability (Observed / Proposed) | Description |
-|---|---|---|---|---|
-| `_id` | `string` | Proposed PK Candidate (Source Document ID; pending) | `NOT NULL` (Proposed; `UNIQUE` if PK) | MongoDB buyer preference document ID. |
-| `userId` | `string` | Proposed FK Reference Key & Match Key (PK candidate; pending) | `NOT NULL, UNIQUE` (Proposed) | User identifier referenced by `transactions.buyerId`; requires a proposed `UNIQUE` constraint to support the B-01 relationship even if `_id` is selected as the primary key. |
-| `budgetMin` | `int64` | Attribute | Nullable (1/12 nulls observed) | Minimum buyer budget. |
-| `budgetMax` | `int64` | Attribute | Nullable (1/12 nulls observed) | Maximum buyer budget. |
-| `intendedUse` | `string` | Attribute | Nullable (1/12 nulls observed) | Intended property use. |
-| `landType` | `string` | Attribute | Nullable (1/12 nulls observed) | Preferred land type. |
-| `location` | `string` | Attribute | Nullable (1/12 nulls observed) | Preferred location. |
-| `minLotSize` | `int64` | Attribute | Nullable | Minimum preferred lot size. |
-| `createdAt` | `timestamp[us]` | Audit Timestamp | Nullable | Record creation timestamp. |
-| `updatedAt` | `timestamp[us]` | Audit / Dedup Timestamp | Nullable | Last-update timestamp used by B-01 lookup deduplication. |
-
-*(Technical source column `__v` (`int64`) is also present in `buyer_listings.parquet` and may be omitted from reporting tables unless raw parity is required.)*
-
----
-
-### 2.4 Table Specification: `properties` (Proposed Dimension from Issue #4)
-
-- **Table Name:** `properties` *(Proposed; inclusion alongside `integrated_transactions` is pending group decision)*
-- **Table Type:** Dimension / Lookup Table *(Proposed)*
-- **Source Handover File:** `data/processed/property_listings.parquet` (17 columns in observed snapshot)
-- **Purpose:** Stores property listing attributes independently of transactions to support inventory/listing counts, pricing analysis, and parent lookup integrity.
-- **Primary Key / Surrogate Key:** Proposed natural primary key `_id` (verified 12/12 non-null and unique in snapshot; approved B-01 join key). No surrogate key is generated by Stage 2.
-- **Foreign Keys and Relationships:** None (parent table referenced by `transactions.propertyId -> properties._id`).
-- **Constraints:** Proposed `PRIMARY KEY (_id)` (`NOT NULL`, `UNIQUE`). No `CHECK` constraints or defaults are approved.
-- **Indexes / Partitions:** Proposed primary key index on `_id`; optional proposed indexes on `location`, `status`, and `type`. Partitioning not applicable at current volume.
-- **Load-Dependent Columns:**
-  - *Match key (proposed):* `_id`
-  - *Batch ID column (proposed):* `load_batch_id` *(not in Stage 2 output; pending approval)*
-  - *SCD Type 2 history columns:* Not implemented; pending SCD decision in Section 3.
-- **Reason for Inclusion:** Supports property listing analytics (including unsold/untransacted properties) and acts as a parent dimension if normalized loading is approved.
-
-#### Relevant Columns (`properties`)
-
-| Column Name | Stage 2 Physical Type | Key / Role | Nullability (Observed / Proposed) | Description |
-|---|---|---|---|---|
-| `_id` | `string` | Proposed PK & Match Key | `NOT NULL, UNIQUE` (Proposed) | Unique property identifier referenced by `transactions.propertyId`. |
-| `name` | `string` | Attribute | Nullable | Property listing name. |
-| `owner` | `string` | Attribute | Nullable | Property owner identifier/name. |
-| `location` | `string` | Attribute | Nullable | Property location. |
-| `type` | `string` | Attribute | Nullable | Property type. |
-| `price` | `int64` | Measure | Nullable | Listed property price. |
-| `status` | `string` | Attribute | Nullable | Property listing status. |
-| `lat` | `double` | Attribute | Nullable | Property latitude. |
-| `lng` | `double` | Attribute | Nullable | Property longitude. |
-| `lotSize` | `int64` | Measure | Nullable | Property lot size. |
-| `pricePerSqm` | `int64` | Measure | Nullable | Price per square meter. |
-| `size` | `int64` | Measure | Nullable | Property size. |
-| `createdAt` | `timestamp[us]` | Audit Timestamp | Nullable | Record creation timestamp. |
-| `updatedAt` | `timestamp[us]` | Audit / Dedup Timestamp | Nullable | Last-update timestamp used by B-01 lookup deduplication. |
-
-*(Source columns `documents` (`string`), `images` (`string`), and `__v` (`int64`) also exist in `property_listings.parquet` but are excluded from B-01 and are not core analytical columns.)*
-
----
-
-### 2.5 Table Specification: `transactions` (Proposed Normalized Fact from Issue #4)
-
-- **Table Name:** `transactions` *(Proposed; may be omitted if the group chooses to load only `integrated_transactions`)*
-- **Table Type:** Fact Table *(Proposed)*
-- **Source Handover File:** `data/processed/transaction_listings.parquet` (11 columns in observed snapshot)
-- **Purpose:** Stores normalized transaction events linked by foreign keys to `buyers` and `properties`.
-- **Primary Key / Surrogate Key:** Proposed natural primary key `_id` (verified 3/3 non-null and unique in snapshot). No surrogate key is generated by Stage 2.
-- **Foreign Keys and Relationships:** Proposed `buyerId -> buyers(userId)` and `propertyId -> properties(_id)` (validated in `src/transform_validation.py`).
-- **Constraints:** Proposed `PRIMARY KEY (_id)` (`NOT NULL`, `UNIQUE`); proposed `NOT NULL` on `buyerId` and `propertyId`. `completedAt` must remain nullable (2/3 nulls observed in snapshot). No `CHECK` constraints or defaults are approved.
-- **Indexes / Partitions:** Proposed primary key index on `_id`; optional proposed indexes on `buyerId`, `propertyId`, `status`, and `completedAt`. Partitioning not applicable at current volume.
-- **Load-Dependent Columns:**
-  - *Match key (proposed):* `_id`
-  - *Batch ID column (proposed):* `load_batch_id` *(not in Stage 2 output; pending approval)*
-  - *SCD Type 2 history columns:* Not applicable.
-- **Reason for Inclusion:** Provides a normalized fact table if the target warehouse adopts a star/relational schema alongside `buyers` and `properties`.
-
-#### Relevant Columns (`transactions`)
-
-| Column Name | Stage 2 Physical Type | Key / Role | Nullability (Observed / Proposed) | Description |
-|---|---|---|---|---|
-| `_id` | `string` | Proposed PK & Match Key | `NOT NULL, UNIQUE` (Proposed) | Unique transaction identifier. |
-| `buyerId` | `string` | Proposed FK (`buyers.userId`) | `NOT NULL` (Proposed) | Associated buyer reference. |
-| `propertyId` | `string` | Proposed FK (`properties._id`) | `NOT NULL` (Proposed) | Associated property reference. |
-| `amount` | `double` | Measure | Nullable | Transaction amount. |
-| `status` | `string` | Attribute | Nullable | Transaction status. |
-| `notes` | `string` | Attribute | Nullable | Transaction notes. |
-| `createdBy` | `string` | Attribute | Nullable | Creator identifier. |
-| `completedAt` | `timestamp[us]` | Event Timestamp | Nullable (2/3 nulls observed) | Transaction completion timestamp. |
-| `createdAt` | `timestamp[us]` | Audit Timestamp | Nullable | Record creation timestamp. |
-| `updatedAt` | `timestamp[us]` | Audit Timestamp | Nullable | Last-update timestamp. |
-
-*(Technical source column `__v` (`int64`) is also present in `transaction_listings.parquet`.)*
+- **`data/loaded/property_listings.csv` (17 columns in Stage 2 snapshot):** `_id`, `name`, `owner`, `location`, `type`, `price`, `status`, `lat`, `lng`, `lotSize`, `documents`, `createdAt`, `updatedAt`, `__v`, `images`, `pricePerSqm`, `size`. Required identifier: `_id` (non-null, unique).
+- **`data/loaded/buyer_listings.csv` (11 columns in Stage 2 snapshot):** `_id`, `userId`, `__v`, `budgetMax`, `budgetMin`, `createdAt`, `intendedUse`, `landType`, `location`, `minLotSize`, `updatedAt`. Required identifiers: `_id` (non-null, unique primary key) and `userId` (non-null, unique foreign-key reference key).
+- **`data/loaded/transaction_listings.csv` (11 columns in Stage 2 snapshot):** `_id`, `buyerId`, `propertyId`, `amount`, `status`, `notes`, `createdBy`, `completedAt`, `createdAt`, `updatedAt`, `__v`. Required identifiers: `_id` (non-null, unique primary key), `buyerId` (non-null FK to `buyer_listings.userId`), and `propertyId` (non-null FK to `property_listings._id`).
 
 ---
 
 ## 3. Load Strategy and Rules
 
-All loading rules below are **proposed** and **not yet implemented**. Final approval is pending group decisions on target DBMS, table scope, and change-handling policy.
+### 3.1 Load Type: Full-Snapshot Replacement (`FULL_REPLACEMENT`)
 
-### 3.1 Load Type
+- **Implemented Strategy:** Stage 3 implements **Full-Snapshot Replacement (`FULL_REPLACEMENT`)** per dataset CSV file, aligned with Stage 1's full-snapshot extraction and Stage 2's deterministic full-snapshot Parquet outputs.
+- **Not a Database Upsert or True Incremental Load:** Because CSV is flat file storage and upstream stages hand over complete snapshots rather than delta streams, Stage 3 does **not** perform a relational database `UPSERT` and is **not** true incremental loading.
 
-- **Current Upstream Reality:** Stage 1 executes full-snapshot extraction (`find({})` with no incremental timestamp window) and Stage 2 processes the full snapshot and writes deterministic Parquet output files (`src/transform.py` and `src/transform_business.py`).
-- **Proposed Approach (Pending Group Approval — Not Yet Implemented):**
-  - **Option A — Full Reload (Truncate and Reload):** Replace the target table using the complete current Stage 2 snapshot (truncate/clear and bulk-insert inside a transaction). This directly matches the current full-snapshot Stage 1 and Stage 2 behavior and is simple to keep idempotent.
-  - **Option B — Full-Snapshot Upsert (Merge on Match Key):** Read the complete Stage 2 snapshot, insert new records, and update matching records using the chosen match key without truncating the target table. **Snapshot-based upsert is not true incremental loading** because Stage 1 and Stage 2 still process and hand over full snapshots rather than incremental deltas. Furthermore, upsert alone does **not** remove target records that are absent from a later full snapshot (missing-record handling must be explicitly decided under Section 3.4).
-- **True Incremental Load:** Not currently supported end-to-end because neither Stage 1 nor Stage 2 implements incremental extraction windows or change-data deltas. True incremental loading remains a future enhancement pending upstream changes.
-- **Status:** **Pending group approval**; neither full reload nor full-snapshot upsert is currently implemented.
+### 3.2 Write Logic and Existing / New Record Identification
 
-### 3.2 Write Logic
+Before replacing an existing CSV file at `data/loaded/{dataset_name}.csv`, `src/load.py` and `src/load_validation.py` perform key-based inspection against the existing CSV using the dataset's contract primary identifier (`_id`):
 
-- **Proposed Write Method (Not Yet Implemented):** **Full-snapshot upsert** (insert new records, update existing matching records using the chosen match key) or **full reload** (replace the target table using the complete current snapshot via transaction-scoped truncate/delete and bulk insert).
-- **Proposed Match Keys:**
-  - `integrated_transactions`: `_id`
-  - `buyers`: `userId` (B-01 foreign key reference key; or `_id` if document-ID primary key is approved — pending)
-  - `properties`: `_id`
-  - `transactions`: `_id`
-- **Handling Existing Records:**
-  - Under proposed **full-snapshot upsert**: insert incoming records whose match key does not exist in the target table, and update non-key columns for records matching an existing key. Upsert alone does **not** delete target records that are absent from a later full snapshot.
-  - Under proposed **full reload**: replace the entire target table using the complete current Stage 2 snapshot within a transaction (clearing existing rows before bulk-inserting the current snapshot).
+1. **Existing Record Validation (`validate_existing_records` — Rule `L-EXIST-001`):**
+   - If `data/loaded/{dataset_name}.csv` already exists, Stage 3 reads and validates the existing CSV file before writing.
+   - Verifies that the existing CSV has a valid header containing `_id`, that every existing record has a non-null/non-empty unique `_id`, and (for `buyer_listings`) that `userId` is non-null and unique. If existing records are corrupted or invalid, the load fails explicitly rather than overwriting corrupt evidence silently.
+2. **New vs. Existing Record Identification (`identify_records`):**
+   - Compares incoming Stage 2 Parquet rows against existing CSV rows by `_id` without inventing new business keys:
+     - `new_keys` / `new_records`: incoming records whose `_id` is not present in the existing CSV.
+     - `matching_keys` / `matching_records`: incoming records whose `_id` is already present in the existing CSV (further classified into `unchanged_keys` and `updated_keys` by comparing serialized column values).
+     - `absent_existing_keys` / `absent_existing_records`: keys present in the previous CSV that are absent from the incoming full snapshot.
+3. **Traceable Full Replacement (No Silent Discarding):**
+   - Upon passing the 0.5% quality gate, pre-load validation, and temporary-file verification, the verified temporary CSV atomically replaces `data/loaded/{dataset_name}.csv` so the exported CSV reconciles 1:1 with the Stage 2 Parquet handover (`exported_record_count == input_record_count`).
+   - All four comparison counts (`existing_record_count`, `new_record_count`, `matching_record_count`, and `absent_existing_record_count`) are returned in `LoadResult` and persisted in `logs/loading/load_log.jsonl`.
 
-### 3.3 Handling of Changing Data
+### 3.3 Handling of Changing Data, Deleted Records, Late Data, and Schema Drift
 
-- **Current State:** Neither SCD Type 1 nor SCD Type 2 is implemented in Stage 2 or Stage 3, and no SCD history columns (`effective_from`, `effective_to`, `is_current`) exist in any Stage 2 Parquet output.
-- **Proposed Handling (Pending Approval):**
-  - **Dimensions (`buyers`, `properties`):** Proposed **SCD Type 1 (overwrite)** as the baseline so the target reflects the latest approved Stage 2 snapshot without inventing new history columns. If the group requires historical tracking of property price/status or buyer preference changes, **SCD Type 2** would need to be approved along with target-managed history columns and surrogate keys.
-  - **Facts (`transactions`, `integrated_transactions`):** Proposed **overwrite/upsert on `_id`** to reflect legitimate lifecycle updates (such as `status` changes or `completedAt` populating from `NULL` to a timestamp). SCD Type 2 is not proposed for transaction facts.
+- **Changing Data:** Reflected by replacing the CSV with the latest verified Stage 2 snapshot while recording `matching_record_count` (and identifying `unchanged_keys` vs. `updated_keys` via `identify_records`). No SCD Type 2 history columns (`effective_from`, `effective_to`, `is_current`) are added.
+- **Deleted or Absent Records:** Any key present in a prior CSV that is absent from a new Stage 2 snapshot is explicitly identified in `absent_existing_keys` and logged via `absent_existing_record_count` in `logs/loading/load_log.jsonl`.
+- **Late-Arriving Records:** Handled on the next full-snapshot Stage 1 -> Stage 2 -> Stage 3 batch; unmatched late transactions are quarantined by Stage 2 B-01 (`MISSING_BUYER`, `MISSING_PROPERTY`, `MISSING_BUYER_AND_PROPERTY`).
+- **Schema Differences (`L-SCHEMA-001`, `L-REQ-001`):** Missing required identifier columns, unexpected columns outside the Stage 2 contract, column order drift, or incompatible Arrow data types cause pre-load validation to fail with `LoadValidationError` before any CSV file is written.
 
-### 3.4 Deleted or Inactive Records
+### 3.4 0.5% Batch-Wide Data-Quality Gate & Load Strategy Summary
 
-- **Current Upstream Reality:** Stage 1 and Stage 2 do not produce explicit delete flags or tombstones. A document deleted from MongoDB simply does not appear in later full snapshots.
-- **Proposed Handling (Unresolved — Pending Group Approval; Not Yet Implemented):**
-  - If **full reload** is selected, the target table is replaced using the complete current Stage 2 snapshot, so records absent from the latest snapshot are removed automatically.
-  - If **full-snapshot upsert** is selected, **upsert alone does not remove target records that are absent from a later full snapshot**. The group must explicitly decide how to treat missing records:
-    1. **Retain:** Leave absent target records unchanged in the target table.
-    2. **Soft-delete:** Mark absent target records using a proposed target-managed flag (e.g., `is_active` / `is_deleted`, not present in Stage 2 output).
-    3. **Physically delete:** Remove absent target records through an explicit snapshot-reconciliation delete step.
-- **Status:** **Pending group approval.**
+Implemented in `src/quality_gate.py` and enforced across every public Stage 3 entry point (`load.load_all()`, `load.load_dataset()`, `python -m src.load`, `python -m src.load --dataset`, `quality_gate.run_quality_gated_stage2_to_stage3()`, and `src/sample_demo.py`):
 
-### 3.5 Late-Arriving Records and Schema Differences
+- **Threshold:** `MAX_FAILURE_RATE_PERCENT = 0.5` (`0.005`), evaluated independently for `property_listings`, `buyer_listings`, and `transaction_listings` using exact unrounded rational arithmetic (`fractions.Fraction(rejected_records * 100, total_input_records) <= Fraction("0.5")`). Equivalent whole-record allowance: `floor(total_input_records * 0.005)`.
+- **Deduplicated Counting:** Counts unique rejected source records by 0-based row index across Stage 1, Stage 2, and B-01 so a single record violating multiple rules or stages is never double-counted.
+- **Batch-Wide Pass (`<= 0.5%` on all three datasets):** Invalid records are quarantined under `quarantine/{batch_id}_{dataset}.parquet`, accepted valid records only are passed to B-01 (`transform_business.transform_business`) and written to `processed/`, SHA-256 fingerprints of those accepted-only Parquet files are bound to the `BatchQualityGateReport`, and Stage 3 exports the valid CSV files.
+- **Batch-Wide Rejection (`> 0.5%` on any dataset):** Entire batch is rejected (`BATCH DECISION: REJECT`), quarantine evidence is preserved, Stage 3 is skipped completely (`CSVStorageAdapter` is never invoked), previously published CSV outputs remain unchanged, and the CLI exits nonzero (`1`).
+- **Report Integrity Protection (`verify_quality_gate_report`):** Rejects fabricated, malformed, relaxed-threshold (`> 0.5%`), cross-batch, missing-fingerprint, or stale (modified Parquet SHA-256) reports with `QualityGateIntegrityError` before invoking `CSVStorageAdapter`.
+- **Empty Dataset vs. Missing File:** Missing input files raise `FileNotFoundError` (never treated as 0% failure). Present 0-row datasets evaluate to `0.00%` without division by zero (`PASS`; pending instructor confirmation if 0-row batches should instead be rejected).
 
-- **Late-Arriving Records:** Stage 2 does not process late-arriving data incrementally; late records arrive in a subsequent Stage 1 full snapshot and are reprocessed through Stage 2. In Stage 3 (proposed), late-arriving records included in a new Stage 2 handover would be inserted or updated normally via the batch's full reload or upsert on the match key. Unmatched late transactions are already intercepted and quarantined by Stage 2 B-01 (`MISSING_BUYER`, `MISSING_PROPERTY`, `MISSING_BUYER_AND_PROPERTY`).
-- **Schema Differences:** Proposed Stage 3 behavior (not yet implemented) is to validate the incoming Parquet schema against the expected target contract before writing:
-  - **Missing required columns or incompatible data types:** Reject the batch before writing any rows and log the schema mismatch for investigation.
-  - **Unexpected extra columns:** Hold/flag the batch for manual review rather than silently altering the target table or silently dropping unapproved columns.
-
-### 3.6 Load Order and Dependencies
-
-- **Parent-Child Order (When Loading Normalized Tables):**
-  1. Load `buyers` and `properties` first (parent lookup/dimension tables).
-  2. Load `transactions` and/or `integrated_transactions` only after parent loads succeed.
-- **Standalone B-01 Load:** If only `integrated_transactions` is loaded, no parent-table load dependency exists inside the target database because buyer and property attributes are already joined by Stage 2 B-01.
-- **Unmatched Foreign Keys:**
-  - For `integrated_transactions.parquet`, Stage 2 B-01 already guarantees every row matched both a buyer and a property (unmatched rows are quarantined before Stage 3).
-  - If an unmatched foreign key occurs during Stage 3 loading (for example, when loading `transaction_listings.parquet` or if target dimension tables are out of sync), proposed behavior is to **fail and roll back the affected table/batch** (or reject the affected rows to a load-stage rejection output, pending Section 4/5/8 rules) rather than inserting orphan facts or fabricating an `"Unknown"` dimension member. Whether to use strict rejection or an `"Unknown"` dimension member is **pending group approval**.
-
-### 3.7 Transaction and Rollback Handling
-
-- **Proposed Transaction Scope (Pending DBMS Selection & Group Approval):**
-  - **Per-table transaction:** Each target table load executes within a single database transaction (`BEGIN` ... `COMMIT`), stopping the batch if any table fails.
-  - **Whole-batch transaction (preferred if supported by selected DBMS):** All target tables in the batch execute within one atomic transaction so that a child-table failure also rolls back parent-table changes from the same batch.
-- **Proposed Rollback Behavior:** If any write error, constraint violation, connection drop, or critical post-write failure occurs before commit, the loader executes `ROLLBACK` so no partial batch data remains committed in the target table. Subsequent dependent tables in the batch are not executed, and the failure is recorded in load logs.
-- **Implementation Status:** **Unimplemented.** No database transaction or rollback code exists in the repository.
-
-### 3.8 Rerun and Idempotency
-
-- **Objective:** Re-executing the same Stage 3 batch must not create duplicate rows or inflate analytical totals.
-- **Proposed Prevention & Recovery Mechanisms (Not Yet Implemented):**
-  1. **Batch-ID Tracking:** Require an explicit `batch_id` for every Stage 3 load run (matching Stage 2 validation/B-01 convention) and check load metadata before writing to prevent accidentally reloading a `batch_id` that already finished with `SUCCESS`.
-  2. **Idempotent Write Pattern:** Use either (a) full-snapshot upsert/merge on the chosen match key (`_id` / `userId`)—which inserts new records and updates matching records without duplicating rows, while leaving missing-record removal to the approved Section 3.4 policy, (b) transaction-scoped delete-by-`load_batch_id` followed by insert, or (c) transaction-scoped full reload replacing the target table with the complete current snapshot.
-  3. **Failure Recovery:** After correcting the root cause of a failed load, confirm that the failed transaction rolled back cleanly (zero partial rows left for that `batch_id`), then rerun Stage 3 against the same verified Stage 2 Parquet handover artifacts and `batch_id`.
-- **Implementation Status:** **Unimplemented.** Idempotency cannot be claimed until the loader and load metadata store are implemented and tested.
-
-### 3.9 Load Strategy Summary Table
-
-| Table (Proposed) | Load Type (Proposed / Pending) | Write Logic (Proposed) | Match Key (Proposed) | On Failure (Proposed) |
+| Target CSV File | Implemented Load Type | Write & Comparison Logic | Contract Match Key | On Failure Behavior |
 |---|---|---|---|---|
-| `buyers` | Full reload or full-snapshot upsert *(Pending; not true incremental)* | Upsert (SCD Type 1) or full reload (truncate + bulk insert) | `userId` *(FK ref key; or `_id`, pending)* | Roll back transaction, stop batch |
-| `properties` | Full reload or full-snapshot upsert *(Pending; not true incremental)* | Upsert (SCD Type 1) or full reload (truncate + bulk insert) | `_id` | Roll back transaction, stop batch |
-| `transactions` | Full reload or full-snapshot upsert *(Pending; not true incremental)* | Upsert on `_id` or full reload (truncate + bulk insert) | `_id` | Roll back transaction, stop batch |
-| `integrated_transactions` | Full reload or full-snapshot upsert *(Pending; not true incremental)* | Upsert on `_id` or full reload (truncate + bulk insert) | `_id` | Roll back transaction, stop batch |
+| `property_listings.csv` | `FULL_REPLACEMENT` | Verify 0.5% batch gate -> validate existing CSV + identify new/matching keys -> temp CSV write -> read-back verify -> atomic `os.replace` | `_id` | Remove `.tmp` file, preserve prior `.csv`, log `FAILED`/`REJECTED`, exit nonzero |
+| `buyer_listings.csv` | `FULL_REPLACEMENT` | Verify 0.5% batch gate -> validate existing CSV + identify new/matching keys (`_id`, unique `userId`) -> temp CSV write -> read-back verify -> atomic `os.replace` | `_id` (unique FK ref: `userId`) | Remove `.tmp` file, preserve prior `.csv`, log `FAILED`/`REJECTED`, exit nonzero |
+| `transaction_listings.csv` | `FULL_REPLACEMENT` | Verify 0.5% batch gate -> validate FKs against parents + compare existing CSV -> temp CSV write -> read-back verify -> atomic `os.replace` | `_id` | Remove `.tmp` file, preserve prior `.csv`, log `FAILED`/`REJECTED`, exit nonzero |
+| `integrated_transactions.csv` | `FULL_REPLACEMENT` (when B-01 file exists) | Verify 0.5% batch gate -> enforce 29-col B-01 schema + validate FKs + compare existing CSV -> temp CSV write -> read-back verify -> atomic `os.replace` | `_id` | Remove `.tmp` file, preserve prior `.csv`, log `FAILED`/`REJECTED`, exit nonzero |
+
+- **Rerun and Idempotency:** Running `python -m src.load` repeatedly against the same Stage 2 Parquet outputs produces identical deterministic CSV files (`data/loaded/{dataset_name}.csv`) without duplicating rows. On an identical rerun, `new_record_count` is `0` and `matching_record_count` equals `input_record_count`.
 
 ---
 
 ## 4. Pre-Load Validation Checks
 
-Pre-load validation ensures that the Stage 3 target database and incoming Stage 2 handover files are ready before any records are written. These checks are proposed Stage 3 requirements and are *not yet implemented*, because the repository currently has no database loading module or configured target database.
-
-Stage 3 must validate the transformed handover only. It must not repeat extraction, cleaning, standardization, or business transformation checks already performed by Stage 1 and Stage 2.
+Pre-load validation ensures that the Stage 2 handover files, batch quality gate, and target CSV storage are ready before any records are written. Stage 3 validates only the transformed handover and target readiness; it does not repeat extraction, cleaning, standardization, or business transformation rules.
 
 ### 4.1 Pre-Load Validation Check Specification
 
-| Check Name | Target | Purpose | Validation Criteria | Severity |
-|---|---|---|---|---|
-| Target Database Connection | Target database | Confirm that the database is reachable before loading begins. | Connection succeeds within the configured timeout. | Critical |
-| Database Write Permission | Stage 3 load account | Ensure the loading account has permission to write to the required target tables. | Required write permissions are available for all selected target tables. | Critical |
-| Target Table Existence | All selected target tables | Prevent failures caused by missing target tables. | Every required target table exists in the selected database and schema. | Critical |
-| Schema Match | Stage 2 Parquet files and target tables | Prevent incompatible columns and data types from being loaded. | Required columns exist and their data types are compatible with the approved target contract. | Critical |
-| Handover Completeness | Stage 2 output files | Ensure that the expected transformed datasets are available. | All required Stage 2 Parquet files for the approved load scope exist and can be read. | Critical |
-| Handover Approval Status | Transformation handover metadata | Ensure only approved transformed data is loaded. | Handover status equals APPROVED. Until a formal handover mechanism exists, manual approval must be confirmed. | Critical |
-| Input Record Count | Stage 2 handover metadata and Parquet files | Confirm that the incoming record count matches the handover information. | Actual Parquet row count equals the expected count recorded in the handover metadata. | Critical |
-| Duplicate Batch Check | Load metadata or load log | Prevent the same successful batch from being loaded again unintentionally. | The incoming batch_id has no previous SUCCESS load record. | Critical |
-| Storage Availability | Target database storage | Prevent loading failures caused by insufficient storage. | Available storage meets the estimated requirement for the incoming batch. | Critical |
-| Batch Context Completeness | Stage 3 load request | Ensure the load can be identified and traced. | A valid batch ID, target scope, and required transformation reference are available. | Critical |
+| Rule ID / Check Name | Target | Purpose | Validation Criteria | Severity | Status |
+|---|---|---|---|---|---|
+| `0.5% Quality Gate` (`src/quality_gate.py`) | All 3 base processed Parquet datasets & `BatchQualityGateReport` | Block batches where any dataset exceeds `0.5%` rejected records and prevent fabricated/stale report reuse. | Every dataset has exact `failure_rate <= 0.5%`; report is gate-issued, matches `batch_id` (when supplied), and matches current SHA-256 Parquet fingerprints. | Critical | **Implemented** |
+| `L-DATASET-001` (`supported_dataset`) | Dataset name | Restrict loading to approved Stage 2 datasets. | Dataset is one of `property_listings`, `buyer_listings`, `transaction_listings`, `integrated_transactions`. | Critical | **Implemented** |
+| `L-INPUT-001` (`input_parquet_readable`) | `data/processed/{dataset}.parquet` | Ensure handover files exist and are valid Parquet. | File exists, is a regular file, and is readable by `pyarrow.parquet`. | Critical | **Implemented** |
+| `L-REQ-001` (`required_identifier_columns` / `values`) | Contract identifier columns | Ensure required identifiers are present and non-null. | Required IDs (`_id`, `userId`, `buyerId`, `propertyId`, `buyer_userId`) exist and are non-null. | Critical | **Implemented** |
+| `L-SCHEMA-001` (`schema_contract_conformance`) | Parquet schema | Prevent incompatible columns, column order drift, or type mismatches. | Exact 29-column B-01 schema for `integrated_transactions`; valid Stage 2 contract columns, order, and Arrow types for base datasets. | Critical | **Implemented** |
+| `L-PK-001` (`primary_key_uniqueness`) | `_id` | Prevent duplicate or missing primary identifiers. | `_id` has 0 null/empty values and 0 duplicates. | Critical | **Implemented** |
+| `L-UNIQUE-001` (`unique_reference_key_userId`) | `buyer_listings.userId` | Preserve B-01 foreign-key reference uniqueness. | `userId` has 0 null/empty values and 0 duplicates. | Critical | **Implemented** |
+| `L-REF-001` (`referential_integrity_*`) | `propertyId -> property_listings._id`, `buyerId -> buyer_listings.userId` | Prevent orphan transaction references. | 100% match when parent dataset is available (`SKIPPED` / Non-critical when parent dataset is absent in isolated calls). | Critical | **Implemented** |
+| `L-EXIST-001` (`existing_records_validation`) | Existing `data/loaded/{dataset}.csv` | Prevent silently overwriting corrupted target CSVs. | Existing CSV (when present) has valid header and non-null, unique `_id` (and `userId` for buyers). | Critical | **Implemented** |
+| Target Storage Accessibility (`CSVStorageAdapter.connect`) | `data/loaded/` directory | Confirm target storage directory is writable. | Directory exists or can be created without `OSError`; raises `StorageConnectionError` on failure. | Critical | **Implemented** (adapted for CSV) |
+| Handover `APPROVED` Manifest / Duplicate Batch Check / Storage Quota | Stage 2 handover manifest & `load_log.jsonl` | Confirm formal Stage 2 approval, prevent accidental duplicate `batch_id` loads, and verify disk quota. | Handover manifest status = `APPROVED`; `batch_id` not previously loaded with `SUCCESS`; sufficient disk space. | Critical | **Proposed / Pending Policy** |
 
-### 4.2 Validation Failure Handling
+### 4.2 Pre-Load Validation Failure Handling
 
-The following behavior is proposed:
-
-- If a critical validation check fails, Stage 3 must stop before writing records to the target database.
-- The failure must be recorded with the corresponding check name, error code, and error message.
-- The responsible operator must review and correct the problem before retrying the load.
-- Non-critical warnings may be recorded for review, provided they do not violate required data contracts or approved acceptance rules.
-- No incoming records should be silently removed to make a pre-load check pass.
-
-*Implementation Status:* These checks are proposed for Stage 3. Existing Stage 2 validation is implemented in src/transform_validation.py, but it does not validate database connectivity, target-table availability, database permissions, or load-batch duplication.
+- If any critical pre-load check or the 0.5% quality gate fails, Stage 3 stops **before** writing any CSV records.
+- The failure is recorded in `logs/loading/load_log.jsonl` with `error_type` (such as `QUALITY_GATE_REJECTED`, `QUALITY_GATE_INTEGRITY_ERROR`, `LOAD_VALIDATION_ERROR`, `MISSING_INPUT_FILE`, or `STORAGE_CONNECTION_ERROR`) and actionable `error_message`.
+- No incoming records are silently removed by Stage 3 to make a pre-load check pass.
 
 ---
 
 ## 5. Post-Load Validation and Reconciliation
 
-Post-load validation verifies that the records received from Stage 2 were correctly written to the selected target database.
-
-These checks are performed after the proposed database loading operation. They do not introduce new cleaning or business transformation rules. Any data-quality issue discovered after loading must be reported and handled according to the approved rejection, rollback, and acceptance procedures.
+Post-load (post-write) validation verifies that the records written to each temporary CSV file accurately match the Stage 2 input Parquet table before atomic publication via `os.replace`. These checks do not introduce new cleaning or business transformation rules.
 
 ### 5.1 Post-Load Validation Check Specification
 
-| Check Name | Target | Purpose | Validation Criteria | Severity |
-|---|---|---|---|---|
-| Record Reconciliation | Incoming Stage 2 batch and target tables | Detect missing or extra records during loading. | Records Received = Records Loaded + Records Rejected. | Critical |
-| Batch Row Count | Target table | Confirm that the expected number of records was written for the batch. | Actual successfully loaded row count equals the expected accepted row count. | Critical |
-| Primary Key Uniqueness | Primary key of each target table | Prevent duplicate records in the target. | Duplicate primary key count equals 0. | Critical |
-| Referential Integrity | Foreign key relationships between target tables | Prevent orphan records in normalized fact and dimension tables. | All required foreign key references match an existing parent record. | Critical |
-| Required Column Null Check | Target table required columns | Ensure required identifiers and keys are present. | Null count in approved NOT NULL columns equals 0. | Critical |
-| Schema and Data Type Check | Target table columns | Confirm that loaded records conform to the target schema. | Actual target column types and structure match the approved target contract. | Critical |
-| Aggregate Reconciliation | Applicable numeric measures | Detect possible value loss during loading. | If an aggregate check is approved for a measure, the incoming accepted batch total equals the corresponding loaded target total. | Critical |
-| Load Error Check | Load logs and target database | Identify database errors, constraint violations, and interruptions. | No unresolved critical loading errors or constraint violations remain. | Critical |
+| Rule ID / Check Name | Target | Purpose | Validation Criteria | Severity | Status |
+|---|---|---|---|---|---|
+| `L-CSV-001` (`csv_header_and_column_order`) | Temporary / exported CSV | Confirm exported headers and column order match the Stage 2 contract. | CSV header row exactly equals `source_table.column_names`. | Critical | **Implemented** |
+| `L-REC-001` (`record_count_reconciliation`) | Input Parquet & exported CSV | Detect missing or extra rows during CSV serialization. | `Records Received = Records Loaded + Records Rejected` (`exported_record_count == input_record_count` on passing load). | Critical | **Implemented** |
+| `L-VAL-001` (`csv_value_verification`) | Every row and cell of exported CSV | Confirm zero data corruption or value loss during CSV serialization. | Re-parsing every cell against the Arrow field type matches the source table value (`int`, `math.isclose` for `double`, ISO 8601 `timestamp[us]`, `string`, `""` for `null`). | Critical | **Implemented** |
+| Aggregate Measure Reconciliation | Applicable numeric measures (e.g., sum of `amount`) | Detect aggregate value drift across a batch. | Incoming accepted batch total equals loaded target total when an aggregate check is approved. | Critical | **Proposed** (subsumed by exact row-by-row `L-VAL-001` in CSV mode) |
 
 ### 5.2 Record Reconciliation
 
 The required reconciliation equation is:
 
+```text
 Records Received = Records Loaded + Records Rejected
+```
 
-Definitions:
+- **Records Received (`input_record_count`):** Number of accepted records handed over by Stage 2 to Stage 3 for the dataset.
+- **Records Loaded (`exported_record_count`):** Number of records successfully written, verified, and published to `data/loaded/{dataset_name}.csv`.
+- **Records Rejected (`rejected_record_count`):** Number of records received by Stage 3 that were not exported due to load-stage validation or export failure.
+- Records quarantined during Stage 2 (`data/quarantine/`) are tracked in Stage 2 validation reports and the 0.5% quality-gate report, and are not double-counted as Stage 3 rejections.
+- Key-comparison metrics (`existing_record_count`, `new_record_count`, `matching_record_count`, `absent_existing_record_count`) are logged separately and are not added on top of `exported_record_count` in the reconciliation equation.
 
-- *Records Received:* Number of records handed over by Stage 2 for the current load batch.
-- *Records Loaded:* Number of records successfully written to the target database.
-- *Records Rejected:* Number of records received by Stage 3 but not written because of load-stage failures, such as database constraint violations.
+### 5.3 Referential Integrity & B-01 Considerations
 
-Records already rejected or quarantined by Stage 2 are not counted as Stage 3 load rejections because they are not part of the accepted Stage 2 handover.
+- For normalized datasets, `transaction_listings.buyerId` references `buyer_listings.userId`, and `transaction_listings.propertyId` references `property_listings._id`.
+- For `integrated_transactions.parquet`, Stage 2 B-01 (`src/transform_business.py`) performs inner joins (`buyerId == userId` and `propertyId == _id`), deduplicates lookup keys by latest `updatedAt`, quarantines unmatched transactions under `MISSING_BUYER`, `MISSING_PROPERTY`, or `MISSING_BUYER_AND_PROPERTY`, and reconciles `Input Transactions = Integrated Transactions + Quarantined Transactions`. Stage 3 never repeats B-01 joins or silently injects unmatched records.
 
-For example, if a batch contains 100 records received from Stage 2, 98 successfully loaded records, and 2 rejected records:
+### 5.4 Handling Post-Load Validation Failures
 
-100 = 98 + 2
-
-The reconciliation passes.
-
-records_updated and records_inserted should be tracked separately as load operation metrics. When using upsert, they must not be added again to the reconciliation equation if both are already included in the successfully loaded count.
-
-### 5.3 Referential Integrity Considerations
-
-For the proposed normalized target structure:
-
-- transactions.buyerId must reference buyers.userId.
-- transactions.propertyId must reference properties._id.
-
-If the group chooses to load only integrated_transactions, the B-01 output already contains matched buyer and property information from Stage 2. Separate target dimension tables are not required for that standalone table.
-
-The Stage 2 B-01 process already classifies unmatched transactions and places them in quarantine. Stage 3 must not repeat those business joins or silently add unmatched records.
-
-### 5.4 Handling Validation Failures
-
-The proposed handling is:
-
-- Critical reconciliation, uniqueness, schema, or referential-integrity failures prevent the batch from being marked successful.
-- If the load is still inside an active database transaction, the proposed behavior is to roll back the transaction.
-- If data has already been committed, recovery must follow the approved rollback or batch-recovery procedure.
-- Failed records and their error reasons must be recorded for investigation.
-- The original Stage 2 handover files must remain unchanged.
-
-*Implementation Status:* Post-load validation and reconciliation are not yet implemented. Existing Stage 2 validation checks apply before handover and must not be represented as completed Stage 3 database validation.
+- Because verification (`CSVStorageAdapter.verify`) runs against the hidden `.tmp` file **before** `os.replace`, any `L-CSV-001`, `L-REC-001`, or `L-VAL-001` failure triggers `CSVStorageAdapter.rollback()`, deletes the `.tmp` file, preserves any pre-existing `data/loaded/{dataset_name}.csv` untouched, logs `final_load_status = "FAILED"`, and raises `LoadValidationError`.
+- Original Stage 2 input Parquet files in `data/processed/` remain unchanged.
 
 ---
 
 ## 6. Load Metadata and Log Specification
 
-Stage 3 must maintain load metadata and logs to provide traceability for every batch written to the target database.
+Stage 3 maintains structured JSON Lines load metadata via `src/load_logger.py` (`logs/loading/load_log.jsonl`) and batch quality-gate decision logs via `src/quality_gate.py` (`quality_gate_log.jsonl`).
 
-The metadata should connect each Stage 3 load operation to its corresponding Stage 2 transformation run and batch.
+### 6.1 Implemented Load Metadata Fields (`src/load_logger.py`)
 
-The following specification is proposed based on the Lab 5 requirements.
+| Field Name | Purpose | Example Value / Format | Status |
+|---|---|---|---|
+| `load_run_id` | Unique identifier for the Stage 3 load run. | `LOAD_20261206_01` or UUID | **Implemented** |
+| `transformation_run_id` | Links the load run to Stage 2 (recorded only when genuinely supplied; otherwise `null`). | `TRN_20261206_01` or `null` | **Implemented** |
+| `batch_id` | Identifies the batch being loaded (recorded only when genuinely supplied; otherwise `null`). | `BATCH_20261206` or `null` | **Implemented** |
+| `dataset_name` | Target dataset name (or `batch_quality_gate` on batch-level gate rejection). | `integrated_transactions` | **Implemented** |
+| `input_parquet_path` | Path to the Stage 2 input Parquet file or directory. | `data/processed/integrated_transactions.parquet` | **Implemented** |
+| `output_csv_path` | Path to the published CSV output (`null` on failure/rejection). | `data/loaded/integrated_transactions.csv` | **Implemented** |
+| `load_type` | Load strategy applied. | `FULL_REPLACEMENT` | **Implemented** |
+| `start_timestamp`, `end_timestamp` | UTC ISO 8601 execution boundaries ending in `Z`. | `2026-12-06T04:00:02Z` | **Implemented** |
+| `duration_seconds` | Elapsed load duration in seconds. | `0.142` | **Implemented** |
+| `input_record_count` | Number of rows read from Stage 2 Parquet. | `100` | **Implemented** |
+| `exported_record_count` | Number of rows verified and published to CSV. | `100` | **Implemented** |
+| `rejected_record_count` | Number of rows not exported due to failure/rejection. | `0` | **Implemented** |
+| `existing_record_count`, `new_record_count`, `matching_record_count`, `absent_existing_record_count` | Key-based comparison counts against any prior CSV at `data/loaded/{dataset_name}.csv`. | `95`, `5`, `95`, `0` | **Implemented** |
+| `validation_status`, `validation_checks` | Overall validation status (`PASSED` 
+/ `FAILED`) and serialized `LoadCheckResult` details. | `PASSED`, `[...]` | **Implemented** |
+| `final_load_status` | Final load outcome. | `SUCCESS`, `FAILED`, or `REJECTED` | **Implemented** |
+| `error_type`, `error_message` | Structured error category and diagnostic text when applicable. | `QUALITY_GATE_REJECTED`, message | **Implemented** |
+| `code_version` | Version from caller or `LOAD_CODE_VERSION` env var (`null` if unset). | `v1.0.0` or `null` | **Implemented** |
+| `batch_window` | Date range covered by the batch. | `null` (not available from full-snapshot Stage 1) | **Unavailable Upstream** |
 
-### 6.1 Required Load Metadata Fields
+### 6.2 Logging Format, Storage, and Failure Behavior
 
-| Field Name | Purpose | Example Value / Format |
-|---|---|---|
-| run_id | Unique identifier for the Stage 3 load run. | LOAD_20261020_0400 |
-| transformation_run_id | Links the load operation to the Stage 2 transformation run. | TRN_20261020_0300 |
-| batch_id | Identifies the specific batch being loaded. | BATCH_20261020 |
-| batch_window | Identifies the data date range covered by the batch, when available. | 2026-10-20 to 2026-10-20 |
-| table_name | Identifies the target table being loaded. | integrated_transactions |
-| load_type | Indicates whether the operation is a full reload or incremental load. | FULL |
-| load_start_ts | Records when the loading operation starts. | 2026-10-20T04:00:02Z |
-| load_end_ts | Records when the loading operation finishes. | 2026-10-20T04:03:41Z |
-| load_duration_sec | Measures the total loading time in seconds. | 219 |
-| status | Records the result of the load operation. | SUCCESS, FAILED, WARNING |
-| records_received | Number of records received from the Stage 2 handover. | 100 |
-| records_inserted | Number of new records inserted into the target. | 80 |
-| records_updated | Number of existing records updated during upsert. | 18 |
-| records_rejected | Number of records that failed to load. | 2 |
-| pre_load_result | Records the result of the pre-load validation checks. | PASS |
-| post_load_result | Records the result of the post-load validation checks. | PASS |
-| error_code | Identifies the error category when a failure occurs. | DB_CONSTRAINT_ERROR |
-| error_message | Provides a description of the failure, when applicable. | Foreign key constraint violation |
-| load_code_version | Identifies the version of the Stage 3 loading code. | v1.0.0 |
-
-The example values above illustrate the proposed metadata format. They are not actual Stage 3 execution results.
-
-### 6.2 Logging Format and Storage
-
-The proposed Stage 3 logging format is JSON Lines (.jsonl), with one metadata record per load operation or target-table load.
-
-Proposed storage location:
-
-logs/loading/load_log.jsonl
-
-Each record should contain the required load metadata fields, including the run identifier, batch identifier, target table, timestamps, record counts, validation results, and error details.
-
-The log must not contain passwords, database credentials, connection strings, or secret keys.
+- **Format & Location:** JSON Lines (`.jsonl`) written to `logs/loading/load_log.jsonl` (configurable via `--log-path`, `LOAD_LOG_PATH`, or `LOAD_LOG_DIR`). Sample demonstration logs are isolated under `logs/sample_demo/`.
+- **Quality-Gate Log:** `quality_gate.write_quality_gate_log()` records batch-level `batch_id`, `max_failure_rate_percent`, `batch_decision`, `stage3_allowed`, `failed_datasets`, `reason`, `dataset_fingerprints` (SHA-256), and per-dataset counts/rates.
+- **No Silent Logging Failures:** If writing to `load_log.jsonl` fails, `LoadLoggingError` is raised and propagated so a load whose status was not recorded is never silently reported as successful.
+- **Security:** Logs must never contain passwords, MongoDB URIs, API keys, or other secrets.
 
 ### 6.3 Purpose of Load Metadata and Logs
 
 | Purpose | Description |
 |---|---|
-| Monitoring | Tracks load status, execution duration, and record counts for each batch. |
-| Troubleshooting | Helps identify database errors, failed validation checks, and rejected records. |
-| Auditing | Provides a history of when data was loaded, which target table received it, and the result of the operation. |
-| Data Lineage | Connects the Stage 3 load run to its corresponding Stage 2 transformation run and batch. |
-| Recovery | Helps identify failed batches and determine which batch must be reviewed or rerun. |
+| **Monitoring** | Tracks load status, execution duration, quality-gate failure rates, and exported record counts per batch. |
+| **Troubleshooting** | Identifies quality-gate rejections, schema/type mismatches, FK violations, and CSV write/verification errors. |
+| **Auditing** | Provides a timestamped history of every load execution, SHA-256 Parquet fingerprints, and key-comparison counts. |
+| **Data Lineage** | Links `load_run_id` to `transformation_run_id`, `batch_id`, input Parquet path, and output CSV path. |
+| **Recovery** | Identifies rejected or failed batches so operators can inspect quarantine files and rerun after correction. |
 
-### 6.4 Relationship with Existing Stage 2 Metadata
+### 6.4 Relationship with Stage 2 Transformation Metadata
 
-Stage 2 already has a transformation logger implemented in src/transform_logger.py.
+Stage 2 maintains its own JSONL log via `src/transform_logger.py` (`logs/transformation/transformation_log.jsonl`). Stage 3 keeps load metadata separate in `logs/loading/load_log.jsonl` and links to Stage 2 via `transformation_run_id` and `batch_id` when provided by the caller or orchestrator (`run_quality_gated_stage2_to_stage3`, `sample_demo.py`).
 
-It records transformation-related information such as:
-
-- run_id
-- parent_run_id
-- batch_id
-- Dataset name
-- Input and output file paths
-- Start and end timestamps
-- Records read, output, rejected, and modified
-- Applied rules
-- Validation results
-- Error information
-- Code and rule versions
-
-Stage 3 should maintain its own load metadata rather than treating the Stage 2 transformation log as a database load log.
-
-The Stage 2 metadata should be referenced by Stage 3 to preserve the relationship between transformation and loading.
-
-*Current Metadata Limitations:*
-
-- Stage 2 does not automatically propagate a formal transformation run ID into every processed Parquet file.
-- A formal handover manifest and automated APPROVED status are not currently implemented.
-- The batch window is not automatically available because Stage 1 currently performs full-snapshot extraction without a defined date-range window.
-- Stage 3 load metadata and logs/loading/load_log.jsonl do not yet exist.
-
-*Implementation Status:* The Stage 2 transformation logger is implemented. The Stage 3 load logger, load metadata storage, database integration, and automated lineage between transformation and loading remain proposed and unimplemented.
+---
 
 ## 7. Log Retention, Rejected Data, and Access
 
-This section defines the proposed retention, storage, access, archiving, and deletion rules for Stage 3 load logs and rejected records.
-
-All policies below are *proposed and pending group approval*. No Stage 3 database loader or retention-management process has been implemented.
+This section defines operational retention, rejected-data management, access, archiving, deletion, and backup policies for Stage 3. While log writing (`logs/loading/load_log.jsonl`) and Stage 2 quarantine (`data/quarantine/`) are implemented, **retention periods, automated archiving/deletion, and formal backup schedules remain Proposed / Pending Group Policy**.
 
 ### 7.1 Log Retention
 
-Load logs must be retained to support monitoring, troubleshooting, auditing, data lineage, and recovery of failed batches.
-
-| Log Type | Proposed Storage Location | Retention Period | Justification |
+| Log Type | Storage Location | Retention Period | Justification |
 |---|---|---|---|
-| Operational load logs | logs/loading/load_log.jsonl | Pending approval | Used for monitoring load execution, identifying errors, and troubleshooting failed batches |
-| Audit records | Approved audit storage location (pending) | Pending approval | Used to trace load activities, batch outcomes, and changes to target data |
+| Operational load logs (`src/load_logger.py`) | `logs/loading/load_log.jsonl` *(Implemented)* | Pending group approval | Monitoring load execution, troubleshooting errors, and verifying batch outcomes. |
+| Quality-gate decision logs (`src/quality_gate.py`) | `quality_gate_log.jsonl` *(Implemented)* | Pending group approval | Auditing 0.5% threshold decisions, failure rates, and SHA-256 Parquet fingerprints. |
+| Audit archive records | Approved audit storage location *(Pending)* | Pending group approval | Long-term traceability of batch outcomes and target data updates. |
 
-Operational logs should contain the load metadata defined in Section 6, including run IDs, batch IDs, timestamps, record counts, validation results, and load status.
+### 7.2 Rejected and Quarantined Data Management
 
-Audit records may require a longer retention period than operational logs, depending on organizational and academic project requirements.
+- **Stage 2 Validation & B-01 Quarantine (Implemented):** Rejected rows within or above the 0.5% threshold are preserved in `data/quarantine/{batch_id}_{dataset}.parquet` and `data/quarantine/{batch_id}_unmatched_transactions.parquet` with rejection/exclusion reasons and `batch_id`. They are never silently discarded or mixed into valid Stage 3 CSV outputs.
+- **Stage 3 Load-Stage Rejection Records (Proposed):** If future row-level Stage 3 rejections are stored separately from Stage 2 quarantine, the proposed location is `data/rejected/loading/{batch_id}_{dataset}_rejected.parquet` (not currently implemented because Stage 3 rejects failed datasets/batches atomically before publishing CSVs).
 
-*Retention Status:* Not implemented. Retention periods and the final audit storage location require group approval.
-
-### 7.2 Rejected Data Management
-
-Records rejected during Stage 3 loading must be preserved separately from successfully loaded records.
-
-| Item | Proposed Specification |
-|---|---|
-| Storage Location | data/rejected/loading/ |
-| File Naming | {batch_id}_{table_name}_rejected.parquet |
-| Identification | Each rejected record should retain its source batch ID and target table reference |
-| Rejection Details | Record the rejection reason, error code, and relevant validation failure |
-| Retention | Pending approval |
-
-Rejected records include records that the target database does not accept because of constraint violations, invalid target values, or other load-related failures.
-
-Stage 3 rejected records must be distinguished from records already quarantined during Stage 2 transformation. Stage 3 must not reprocess or re-clean the original transformation outputs.
-
-Rejected records must remain available for investigation and recovery. They must not be silently discarded or included in successful load counts.
-
-*Implementation Status:* Proposed only. No Stage 3 rejected-record storage or recovery mechanism currently exists.
-
-### 7.3 Access Permissions
-
-Access to load logs, rejected records, and target data should follow the principle of least privilege.
+### 7.3 Access Permissions (Proposed Policy)
 
 | Role | Read Access | Write Access | Delete Access |
 |---|---|---|---|
-| Data Engineer / Pipeline Operator | Load logs, rejected records, and load outputs | Execute approved loads and write operational logs | Only through an approved retention or maintenance process |
-| Project Members / Analysts | Approved load reports and authorized datasets | No direct modification of load logs or rejected records | No |
-| Database Administrator | Target database and approved operational records | Database administration and recovery operations | Subject to approved retention and backup policies |
+| Data Engineer / Pipeline Operator | Load logs, quarantine files, and CSV outputs | Execute approved loads and write operational logs | Only through an approved retention or maintenance process |
+| Project Members / Analysts | Approved CSV outputs (`data/loaded/`) and load reports | No direct modification of logs or quarantine files | No |
+| System / Infrastructure Administrator | Storage directories and operational records | Maintenance and backup/recovery operations | Subject to approved retention and backup policies |
 
-Database credentials, passwords, API keys, and other secrets must never be stored in Markdown documentation, log files, or rejected-data files.
+Credentials, passwords, connection strings, and secret keys must never be stored in Markdown documentation, CSV outputs, quarantine files, or log files.
 
-The actual database account and role privileges will be documented after the target DBMS and access policy are approved.
+### 7.4 Archiving and Deletion Rules (Proposed Policy)
 
-### 7.4 Archiving and Deletion Rules
+1. Operational logs should be archived before removal when no longer needed for routine monitoring.
+2. Audit records must be retained according to the approved retention policy.
+3. Quarantine files and logs must not be deleted while their related batch is under investigation, audit, or recovery, or before their approved retention period expires.
+4. Deletion must be performed through an authorized maintenance process recording affected files, deletion date, and responsible operator.
 
-The following rules are proposed:
+### 7.5 Target Output Backup (Proposed Policy)
 
-1. Operational logs should be archived before removal when they are no longer needed for routine monitoring.
-2. Audit records should be retained according to the approved audit-retention policy.
-3. Rejected records must not be deleted while their related batch is under investigation or recovery.
-4. Records must not be deleted before their approved retention period expires.
-5. Deletion must be performed through an authorized maintenance process.
-6. The deletion process should record the affected files or records, deletion date, and responsible operator.
-
-If a batch is still under investigation, audit, or recovery, its associated logs and rejected records must be retained even if the normal retention period has expired.
-
-*Implementation Status:* Archiving, scheduled deletion, and retention enforcement are not implemented.
-
-### 7.5 Target Database Backup
-
-Before major loads or operations that replace existing target data, a backup or snapshot should be considered.
-
-| Backup Item | Proposed Rule |
-|---|---|
-| Backup Scope | Target tables affected by the load |
-| Backup Timing | Before major full reloads or destructive operations |
-| Backup Location | Approved database backup location (pending) |
-| Recovery Purpose | Restore the previous target state if a load causes data loss or inconsistency |
-| Backup Frequency | Based on the approved load schedule and recovery requirements |
-
-For full reload operations, a backup or recoverable snapshot is particularly important because existing target data may be replaced.
-
-The backup mechanism depends on the selected target DBMS and must be finalized after the database platform is approved.
-
-*Implementation Status:* Not implemented. Backup procedures and recovery objectives are pending approval.
+Before major full-replacement loads, a backup or snapshot of `data/loaded/` should be considered so previous verified CSV outputs can be restored if an operational error occurs after publication. Automated backup scheduling is pending group approval.
 
 ---
 
 ## 8. Load Acceptance, Rollback, and Completion Rules
 
-This section defines how Stage 3 determines whether a batch is accepted, requires manual review, or must be rejected.
+### 8.1 Automatic Approval (Implemented for 0.5% Gate & CSV Verification)
 
-All acceptance and recovery rules below are *proposed and not yet implemented*.
+A Stage 3 batch is automatically approved and published when all critical checks pass:
 
-### 8.1 Automatic Approval
+| Validation Condition | Acceptance Criteria | Pipeline Action | Decision Type | Status |
+|---|---|---|---|---|
+| 0.5% Batch Quality Gate | Every logical dataset has exact `failure_rate <= 0.5%` and report passes `verify_quality_gate_report()` | Allow Stage 3 loading to proceed | Automatic | **Implemented** |
+| Pre-load schema, key, FK, and existing-CSV checks | All critical checks (`L-DATASET-001` through `L-EXIST-001`) pass | Write temporary CSV file | Automatic | **Implemented** |
+| Post-write CSV verification | `L-CSV-001`, `L-REC-001`, and `L-VAL-001` pass on `.tmp` file | Atomically publish CSV via `os.replace` and log `SUCCESS` | Automatic | **Implemented** |
 
-A batch may be automatically approved only when all required critical validation checks pass.
+### 8.2 Manual Review (Proposed Policy)
 
-| Validation Condition | Acceptance Criteria | Pipeline Action | Decision Type |
+Manual review is proposed for non-critical warnings (such as skipped FK checks when an isolated parent dataset is absent, unexpected execution slowdowns, or an empty 0-row snapshot if the instructor requires review). Manual review workflows and reviewer assignments are not yet automated in code.
+
+### 8.3 Rejection, Rollback, and Recovery
+
+A batch is **automatically rejected** (`final_load_status = "REJECTED"` or `"FAILED"`, nonzero CLI exit code `1`) when:
+
+| Failure Condition | Implemented / Required Action | Decision Type | Status |
 |---|---|---|---|
-| Pre-load validation | All critical pre-load checks pass | Allow loading to proceed | Automatic |
-| Target table loading | All required target tables finish loading successfully | Continue to post-load validation | Automatic |
-| Record reconciliation | Records Received = Records Loaded + Records Rejected | Mark reconciliation as passed | Automatic |
-| Primary key validation | No duplicate primary keys exist | Accept key validation | Automatic |
-| Referential integrity | All required foreign-key relationships are valid | Accept relationship validation | Automatic |
-| Required columns | No prohibited NULL values exist | Accept completeness validation | Automatic |
-| Post-load validation | All critical post-load checks pass | Mark the batch as APPROVED | Automatic |
-
-When all critical checks pass and the required reconciliation is satisfied, the batch may be marked as APPROVED and made available to authorized downstream users.
-
-### 8.2 Manual Review
-
-A batch must be held for manual review when it has warnings that do not immediately require rejection but need investigation.
-
-| Condition | Acceptance Criteria | Pipeline Action | Decision Type |
-|---|---|---|---|
-| Non-critical validation warning | One or more non-critical checks produce warnings | Hold publication and notify the responsible operator | Manual |
-| Unexpected but explainable record differences | Difference is investigated and supported by approved rules | Review reconciliation results | Manual |
-| Target performance issue | Load succeeds but exceeds the expected execution time | Review execution logs and performance | Manual |
-| Unusual rejected-record volume | Rejection count requires investigation | Review rejected records and error details | Manual |
-
-The responsible Data Engineer or authorized project member must review the warnings and determine whether the batch can be accepted.
-
-A batch under manual review must not be treated as fully approved until the review is completed and recorded.
-
-*Note:* No numerical tolerance for record differences or warning thresholds has been approved. These must be defined by the group before implementation.
-
-### 8.3 Rejection or Failure
-
-A batch must be rejected when a critical validation check fails or the target data cannot be confirmed as complete and consistent.
-
-| Failure Condition | Required Action | Decision Type |
-|---|---|---|
-| Target database connection fails | Stop the load before writing data | Automatic |
-| Critical schema mismatch | Reject the batch and record the error | Automatic |
-| Duplicate batch detected | Stop the load to prevent duplicate processing | Automatic |
-| Primary key or foreign-key violation | Roll back the affected transaction and reject the batch | Automatic |
-| Record reconciliation fails | Reject the batch and investigate the difference | Automatic |
-| Unrecoverable database error | Stop loading and notify the responsible operator | Automatic |
-| Repeated load failure | Escalate to the responsible Data Engineer for investigation | Manual |
-
-*Rollback Rules:*
-
-1. If loading is performed within a database transaction, a failed load must be rolled back so that partial changes are not retained.
-2. If the transaction has already been committed, recovery must follow the approved backup, snapshot, or batch-specific restoration procedure.
-3. Failed batches must retain their associated logs and rejected records for investigation.
-4. Stage 2 input Parquet files must remain unchanged during Stage 3 recovery.
-5. A corrected batch may be rerun only after the cause of failure has been addressed and the input handover has been verified again.
-
-*Retry Policy:*
-
-- Maximum retry attempts: Pending approval.
-- Wait time between retries: Pending approval.
-- Retry eligibility: Only recoverable failures should be retried.
-- Repeated failures must stop automatic retries and require operator investigation.
+| Any dataset exceeds `0.5%` failure rate | Reject entire batch (`QualityGateRejectedError`), preserve quarantine files, skip Stage 3 for all datasets, leave prior CSVs untouched | Automatic | **Implemented** |
+| Fabricated, relaxed-threshold, cross-batch, or stale report | Reject before `CSVStorageAdapter` (`QualityGateIntegrityError`), log error, exit `1` | Automatic | **Implemented** |
+| Missing or corrupt Stage 2 Parquet file | Fail explicitly (`FileNotFoundError` / `LoadValidationError`), skip CSV export | Automatic | **Implemented** |
+| Pre-load or post-write CSV validation failure, write error, or commit error | Call `CSVStorageAdapter.rollback()`, delete `.tmp` file, preserve prior `.csv`, log `FAILED`, exit `1` | Automatic | **Implemented** |
+| Load log write failure | Raise `LoadLoggingError` so unrecorded loads are never reported as `SUCCESS` | Automatic | **Implemented** |
+| Automatic retry schedule & operator escalation | Retry recoverable failures per approved retry count/wait time; escalate repeated failures | Manual / Automatic | **Proposed / Pending Policy** |
 
 ### 8.4 Completion and Handover
 
-A batch is considered complete only after its loading process and required validation checks have finished successfully.
-
-| Completion Item | Required Information |
-|---|---|
-| Final Load Status | APPROVED, MANUAL REVIEW, or REJECTED |
-| Batch ID | Identifier of the loaded batch |
-| Pipeline Run ID | Unique identifier of the Stage 3 execution |
-| Transformation Run ID | Identifier linking the load to Stage 2 |
-| Target Tables | Names of the successfully loaded tables |
-| Record Counts | Records received, inserted, updated, and rejected |
-| Validation Results | Pre-load and post-load validation outcomes |
-| Error Information | Error codes and messages, if applicable |
-| Completion Timestamp | Date and time when the load finished |
-
-After approval, the pipeline operator should provide a completion report containing the final status, record counts, validation results, and target tables made available for use.
-
-Authorized downstream users or project members should be notified when the batch is approved and the loaded data is ready for reporting, dashboards, or analysis.
-
-A batch under MANUAL REVIEW or REJECTED status must not be announced as successfully completed.
-
-*Implementation Status:* The acceptance, rollback, retry, notification, and handover procedures are proposed and have not yet been implemented.
+A batch is complete when all target CSVs finish verification and `logs/loading/load_log.jsonl` records `final_load_status = "SUCCESS"` with `load_run_id`, `transformation_run_id`, `batch_id`, record counts, and timestamps. Automated downstream user notifications remain proposed; rejected batches are never announced as completed.
 
 ---
 
 ## 9. Common Load Problems and Mitigation
 
-The following table identifies realistic problems that may occur in the proposed Stage 3 batch-loading process.
-
-Because the target DBMS has not yet been finalized, the problems are described in a database-independent manner and should be adjusted to the selected database platform.
-
-| Problem | Possible Cause | Impact on the Load Process | Proposed Solution or Mitigation |
+| Problem | Possible Cause | Impact on the Load Process | Mitigation (Implemented vs. Proposed) |
 |---|---|---|---|
-| Duplicate rows after a rerun | The same batch is loaded more than once without checking its batch ID or using idempotent write logic | Duplicate records may appear in target tables and inflate analytical totals | Check the batch ID before loading. Use approved upsert logic or delete-by-batch-ID followed by reload where appropriate |
-| Foreign key violation | A child table is loaded before its referenced parent table, or the referenced record does not exist | The database may reject records or leave the batch incomplete | Load parent tables before dependent tables. Validate foreign-key references before writing child records |
-| Partial load after a crash | The process stops unexpectedly before all target tables finish loading | Target tables may contain incomplete or inconsistent data | Use database transactions where supported. Roll back failed transactions and apply the approved recovery procedure |
-| Schema mismatch | The Stage 2 Parquet schema differs from the expected target table structure | Inserts or updates may fail because of missing columns, incompatible data types, or unexpected fields | Validate the input and target schemas before loading. Reject the batch when a critical contract mismatch is detected |
-| Load runs too long | Large record volumes, inefficient insert operations, or unnecessary database overhead | Delayed availability of data for reports and analysis | Use bulk-loading operations or batch inserts when supported. Review indexes and query performance |
-| Target database connection failure | Network interruption, unavailable database service, or invalid connection configuration | Loading cannot begin or may stop during execution | Check database availability and connection settings. Retry only recoverable failures according to the approved retry policy |
-| Target table locked by other operations | The load overlaps with queries, maintenance, or other write operations | Load delays, lock waits, or transaction timeouts | Coordinate the loading schedule, avoid conflicting operations, and consider staging tables where supported |
-| Insufficient target storage | The database does not have enough available storage for the incoming batch | Inserts or full reload operations may fail | Check available storage before loading and arrange sufficient capacity before retrying |
-| Unexpected rejected-record volume | Incoming records violate target constraints or contain values incompatible with the target schema | Fewer records are loaded than expected, affecting reconciliation | Preserve rejected records, inspect rejection reasons, and report the issue for investigation without re-cleaning or modifying Stage 2 outputs |
-| Failure during full reload | The target table is cleared or replaced but the new batch fails before completion | Previously available target data may become unavailable | Use a transaction, backup, or staging-and-swap approach where supported. Restore the previous valid target state if recovery is necessary |
+| Batch exceeds 0.5% data-quality threshold | One or more datasets contain excessive missing required fields, duplicate PKs, bad types, or orphan FKs | Publishing bad data would corrupt downstream analytics | **Implemented:** `src/quality_gate.py` rejects the entire batch, preserves quarantine files, and skips Stage 3 for all datasets. |
+| Stale, cross-batch, or fabricated quality-gate report | Parquet files modified after evaluation or wrong report passed programmatically | Could allow unverified data to reach Stage 3 | **Implemented:** `verify_quality_gate_report()` checks gate origin, `<= 0.5%` ceiling, `batch_id`, dataset consistency, and live SHA-256 Parquet fingerprints. |
+| Duplicate rows after a rerun | Same batch loaded repeatedly without idempotent logic | Inflated analytical totals | **Implemented:** `FULL_REPLACEMENT` atomically replaces `data/loaded/{dataset_name}.csv` and logs `new_record_count` / `matching_record_count`. |
+| Foreign key violation | Child transactions reference missing buyer `userId` or property `_id` | Orphan transaction facts | **Implemented:** Parent datasets load first; `L-REF-001` validates FKs; B-01 quarantines unmatched transactions (`MISSING_BUYER`, `MISSING_PROPERTY`, `MISSING_BUYER_AND_PROPERTY`). |
+| Partial or corrupted CSV file after write/commit failure | Disk full, I/O error, or interruption during export | Corrupt or truncated target CSV | **Implemented:** Write to hidden `.tmp` file, read-back verify (`L-CSV-001`, `L-REC-001`, `L-VAL-001`), atomic `os.replace`, and `rollback()` cleanup preserving prior `.csv`. |
+| Multi-file partial state on mid-batch failure | Later dataset fails after earlier dataset CSV already published (on a *passing* batch) | Earlier CSV updated while later CSV stays at previous version | **Documented CSV Limitation:** Flat-file CSV lacks multi-file ACID transactions; rerun the full batch after fixing the failure (or adopt directory-swap/backup policy). |
+| Schema or type mismatch | Stage 2 Parquet schema drifted from contract | Serialization errors or downstream dashboard breakage | **Implemented:** `L-SCHEMA-001` and `L-REQ-001` reject mismatched schemas before writing CSVs. |
+| Unrecorded load status (log write failure) | Log directory unwritable or disk full | Missing audit/monitoring trail | **Implemented:** `LoadLoggingError` propagates explicitly so a load with unknown log status is never reported as `SUCCESS`. |
+| Target storage inaccessible or locked | Missing permissions or external tool holding CSV file open | Export fails or times out | **Implemented / Proposed:** `CSVStorageAdapter.connect()` surfaces `StorageConnectionError`; schedule batch loads off-peak (proposed). |
 
 ### 9.1 General Error Handling Rules
 
-The following rules should apply to all Stage 3 load failures:
+1. Record every failure or quality-gate rejection in `logs/loading/load_log.jsonl` (and `quality_gate_log.jsonl`).
+2. Preserve `load_run_id`, `transformation_run_id`, `batch_id`, and quarantine evidence for traceability.
+3. Stop immediately on any critical failure or quality-gate rejection without publishing invalid CSVs.
+4. Remove temporary `.tmp` files and preserve previously published CSV outputs on failure.
+5. Never modify, re-extract, or re-transform Stage 2 Parquet inputs during Stage 3 recovery.
 
-1. Record the failure in the load metadata and operational log.
-2. Preserve the associated batch ID, pipeline run ID, and transformation run ID for traceability.
-3. Preserve rejected records and relevant error details for investigation.
-4. Stop the affected load when a critical failure occurs.
-5. Roll back uncommitted changes whenever possible.
-6. Retry only after the cause of the failure has been addressed.
-7. Verify reconciliation and post-load validation before approving a recovered batch.
-8. Do not modify, re-extract, or re-transform Stage 2 input files during Stage 3 recovery.
+---
 
-*Implementation Status:* These mitigations are proposed operational guidelines. Their implementation depends on the selected target DBMS, approved load strategy, and finalized recovery policies.
+## 10. Verification, Unit Tests, and Sample Demonstrations
+
+### 10.1 Instructor Loading Unit Test Suite (`tests/test_load.py`)
+
+| Rubric Case | Test Method in `tests/test_load.py` | Verified Behavior |
+|---|---|---|
+| 1. Successful Data Preparation for Loading | `test_01_successful_data_preparation_for_loading` | Reads Stage 2 Parquet, validates contract, preserves nulls, and formats rows for CSV export. |
+| 2. Existing Record Validation | `test_02_existing_record_validation` | Validates existing target CSV keys (`_id`, `userId`) and rejects duplicate or missing keys (`L-EXIST-001`). |
+| 3. New Record Identification | `test_03_new_record_identification` | Compares incoming Parquet rows against existing CSV by `_id`, separating new, matching (unchanged/updated), and absent keys. |
+| 4. Database Connection Error Handling | `test_04_database_connection_error_handling_via_mock_storage_adapter` | Simulates storage connection failure via `MockTransactionalStorageAdapter`, verifying cleanup, `STORAGE_CONNECTION_ERROR` logging, and zero partial output. |
+| 5. Data Integrity Validation | `test_05_data_integrity_validation` | Rejects duplicate PKs, null `userId`, broken foreign keys (`propertyId`, `buyerId`), and invalid B-01 schemas before writing CSVs. |
+| 6. Successful Loading Validation | `test_06_successful_loading_validation` | Verifies exported CSV header order (`L-CSV-001`), row reconciliation (`L-REC-001`), and typed cell values (`L-VAL-001`), and detects tampered CSV values. |
+| 7. Loading Failure Handling | `test_07_loading_failure_handling_and_rollback` | Simulates commit failure via `MockTransactionalStorageAdapter`, verifying `rollback()`, `.tmp` cleanup, preservation of prior CSV file, and `FAILED` log entry. |
+| 8. Successful Database Insertion | `test_08_successful_database_insertion_via_transactional_storage_adapter` | Verifies full transactional adapter lifecycle across all 4 datasets, confirming CSV publication, untouched Stage 2 Parquet inputs, and `SUCCESS` logs. |
+
+### 10.2 Quality-Gate & Sample Demonstration Tests
+
+- **`tests/test_quality_gate.py`:** Covers the 0.5% exact boundary (`0%`, `0.4%`, `0.5%`, `0.6%`, `1%`, unrounded `0.55%`), batch-wide rejection, deduplicated record counting across Stage 1/Stage 2/B-01, direct `load_all()` / `load_dataset()` / CLI protection, production quarantine-and-load (`run_quality_gated_stage2_to_stage3`), SHA-256 report-integrity checks (`verify_quality_gate_report`), and all 5 dummy threshold scenarios (A–E).
+- **`tests/test_sample_demo.py`:** Covers MongoDB-free execution of the six sample CSV datasets (`data/sample/`), production directory isolation, blank `userId` failure handling, and B-01 quarantine verification.
+- See `docs/testing/sample_demonstration.md` for full sample and dummy threshold demonstration instructions.

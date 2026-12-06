@@ -1,0 +1,4 @@
+_id,name,owner,location,type,price,status,lat,lng,lotSize,documents,createdAt,updatedAt,__v,images,pricePerSqm,size
+PROP-S001,Taguig Residential Lot,OWNER-S001,Taguig,Residential Lot,3500000,Available,14.5176,121.0509,150,[],2026-11-01T08:00:00Z,2026-11-10T09:30:00Z,0,[],23333,150
+PROP-S002,Makati Condominium Unit,OWNER-S002,Makati,Condominium,4200000,Available,14.5547,121.0244,65,[],2026-11-02T10:15:00Z,2026-11-11T11:45:00Z,0,[],64615,65
+PROP-S003,Pasig Family Home,OWNER-S003,Pasig,House,5800000,Reserved,14.5764,121.0851,120,[],2026-11-03T07:20:00Z,2026-11-12T13:10:00Z,0,[],48333,120
