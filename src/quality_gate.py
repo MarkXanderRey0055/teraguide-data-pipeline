@@ -28,7 +28,10 @@ from typing import Any, Iterable, Mapping
 
 import pyarrow as pa
 
+# PRESENTATION: QUALITY GATE - MAXIMUM FAILURE RATE
+# The maximum allowed failure rate is 0.5% per logical dataset (exact, unrounded comparison).
 MAX_FAILURE_RATE_PERCENT: float = 0.5
+STAGE2_HANDOVER_FILENAME: str = "_stage2_handover.json"
 LOGICAL_DATASETS: tuple[str, ...] = (
     "property_listings",
     "buyer_listings",
@@ -91,6 +94,11 @@ class BatchQualityGateReport:
     failed_datasets: tuple[str, ...]
     reason: str
     dataset_fingerprints: dict[str, str] = field(default_factory=dict)
+    transformation_run_id: str | None = None
+    transformation_status: str | None = None
+    transformation_timestamp: str | None = None
+    processed_files: dict[str, str] = field(default_factory=dict)
+    b01_output_path: str | None = None
     _issued_by_gate: bool = field(default=False, repr=False, compare=False)
 
     @property
@@ -101,12 +109,18 @@ class BatchQualityGateReport:
         return {
             "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "batch_id": self.batch_id,
+            "transformation_run_id": self.transformation_run_id,
+            "transformation_status": self.transformation_status,
+            "transformation_timestamp": self.transformation_timestamp,
             "max_failure_rate_percent": self.max_failure_rate_percent,
             "batch_decision": self.batch_decision,
+            "quality_gate_decision": self.batch_decision,
             "stage3_allowed": self.stage3_allowed,
             "failed_datasets": list(self.failed_datasets),
             "reason": self.reason,
             "dataset_fingerprints": dict(self.dataset_fingerprints),
+            "processed_files": dict(self.processed_files),
+            "b01_output_path": self.b01_output_path,
             "datasets": {name: ev.to_dict() for name, ev in self.datasets.items()},
         }
 
@@ -258,6 +272,9 @@ def extract_row_indices_from_rejected_rows(
     return indices
 
 
+# PRESENTATION: QUALITY GATE - DATASET EVALUATION (EXACT UNROUNDED 0.5% CHECK)
+# Evaluates each dataset independently using rational arithmetic (Fraction) so rounding
+# never distorts boundary decisions: failure_rate = (rejected / total) * 100 <= 0.5%.
 def evaluate_dataset_quality(
     dataset_name: str,
     total_input_records: int,
@@ -337,6 +354,9 @@ def evaluate_dataset_quality(
     )
 
 
+# PRESENTATION: QUALITY GATE - BATCH-WIDE DECISION
+# Evaluates all 3 base datasets together: if ANY single dataset exceeds 0.5%,
+# the entire ETL batch is marked REJECT and Stage 3 is blocked for all datasets.
 def evaluate_batch_quality(
     dataset_evaluations: Mapping[str, DatasetQualityEvaluation],
     *,
@@ -406,6 +426,9 @@ def bind_processed_directory_fingerprints(
     return replace(report, dataset_fingerprints=fingerprints)
 
 
+# PRESENTATION: QUALITY GATE - STAGE 3 PROTECTION & SHA-256 REPORT INTEGRITY
+# Called by Stage 3 (CSV & SQLite) before any write. Rejects fabricated, relaxed-threshold,
+# cross-batch, or stale reports whose SHA-256 fingerprints do not match processed Parquet files.
 def verify_quality_gate_report(
     report: Any,
     processed_dir: Path,
@@ -545,6 +568,91 @@ def filter_table_by_excluded_indices(
     return table.take(pa.array(keep_indices, type=pa.int64()))
 
 
+def write_stage2_handover(
+    report: BatchQualityGateReport,
+    processed_dir: Path,
+) -> Path:
+    """Atomically persist Stage 2 -> Stage 3 handover metadata alongside processed Parquet files."""
+    import os
+    import tempfile
+
+    directory = Path(processed_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    handover_path = directory / STAGE2_HANDOVER_FILENAME
+    payload = report.to_dict()
+
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=directory,
+        prefix=f".{STAGE2_HANDOVER_FILENAME}.",
+        suffix=".tmp",
+        delete=False,
+    ) as handle:
+        tmp_path = Path(handle.name)
+        json.dump(payload, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+    try:
+        os.replace(tmp_path, handover_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return handover_path
+
+
+def read_verified_stage2_handover(
+    processed_dir: Path,
+    *,
+    batch_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Read and fingerprint-verify ``_stage2_handover.json`` if present in ``processed_dir``.
+
+    Returns the verified handover dictionary (including ``transformation_run_id``)
+    only when:
+    - The handover file exists and is valid JSON.
+    - ``quality_gate_decision == 'PASS'`` and ``transformation_status == 'SUCCESS'``.
+    - ``transformation_run_id`` is a non-empty string.
+    - ``batch_id`` matches when supplied.
+    - Stored SHA-256 ``dataset_fingerprints`` match the live Parquet files in
+      ``processed_dir``.
+
+    Never bypasses ``verify_quality_gate_report()``.
+    """
+    directory = Path(processed_dir)
+    handover_path = directory / STAGE2_HANDOVER_FILENAME
+    if not handover_path.is_file():
+        return None
+    try:
+        payload = json.loads(handover_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    decision = payload.get("quality_gate_decision") or payload.get("batch_decision")
+    if decision != "PASS" or payload.get("transformation_status") != "SUCCESS":
+        return None
+
+    trn_id = payload.get("transformation_run_id")
+    if not isinstance(trn_id, str) or not trn_id.strip():
+        return None
+
+    if batch_id is not None and payload.get("batch_id") != batch_id:
+        return None
+
+    stored_fps = payload.get("dataset_fingerprints")
+    if not isinstance(stored_fps, dict):
+        return None
+    try:
+        current_fps = compute_processed_directory_fingerprints(directory)
+    except OSError:
+        return None
+    for name in LOGICAL_DATASETS:
+        if stored_fps.get(name) != current_fps.get(name):
+            return None
+
+    return payload
+
+
 def write_quality_gate_log(
     report: BatchQualityGateReport,
     log_path: Path,
@@ -605,6 +713,9 @@ def evaluate_processed_directory_quality_gate(
         type_idx = find_schema_type_mismatch_indices(
             table, load_validation.STAGE2_SCHEMAS[dataset_name]
         )
+        # PRESENTATION: QUALITY GATE - DEDUPLICATED REJECTION UNION & QUARANTINE OUTPUT
+        # Unions failing row indices across Stage 1, Stage 2, and type-mismatch checks so
+        # one record violating multiple rules is counted only ONCE, then writes quarantine Parquet.
         combined = stage1_idx | stage2_idx | type_idx
         rejected_by_dataset[dataset_name] = combined
         accepted_tables[dataset_name] = filter_table_by_excluded_indices(table, combined)
@@ -675,6 +786,10 @@ class QualityGatedBatchResult:
     stage3_skipped: bool
 
     @property
+    def transformation_run_id(self) -> str:
+        return self.run_id
+
+    @property
     def passed(self) -> bool:
         return self.quality_gate_report.stage3_allowed and not self.stage3_skipped
 
@@ -720,14 +835,33 @@ def run_quality_gated_stage2_to_stage3(
     if not batch_id:
         raise ValueError("batch_id is required for quality-gated batch execution.")
 
-    run_id = f"batch-{uuid.uuid4().hex[:8]}"
+    transformation_run_id = str(uuid.uuid4())
+    transformation_started = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     raw_dir = Path(raw_dir)
     processed_dir = Path(processed_dir)
     quarantine_dir = Path(quarantine_dir)
     loaded_dir = Path(loaded_dir)
 
     # 1. Stage 2 lossless snapshot read & publication into processed_dir.
-    transform_results = transform.transform_all(raw_dir=raw_dir, processed_dir=processed_dir)
+    try:
+        transform_results = transform.transform_all(raw_dir=raw_dir, processed_dir=processed_dir)
+    except Exception as exc:
+        if transform_log_path is not None:
+            transform_logger.log_transformation(
+                "stage2_batch",
+                run_id=transformation_run_id,
+                batch_id=batch_id,
+                input_file=raw_dir,
+                output_file=processed_dir,
+                status="FAILED",
+                records_read=0,
+                records_output=0,
+                records_rejected=0,
+                error_code=type(exc).__name__.upper(),
+                error_message=str(exc),
+                log_path=transform_log_path,
+            )
+        raise
     raw_paths = {res.dataset_name: res.input_path for res in transform_results}
     tables = {name: pq.read_table(processed_dir / f"{name}.parquet") for name in LOGICAL_DATASETS}
     rows_by_dataset = {name: tables[name].to_pylist() for name in LOGICAL_DATASETS}
@@ -754,6 +888,9 @@ def run_quality_gated_stage2_to_stage3(
         type_idx = find_schema_type_mismatch_indices(
             table, load_validation.STAGE2_SCHEMAS[dataset_name]
         )
+        # PRESENTATION: QUALITY GATE - DEDUPLICATED REJECTION UNION & QUARANTINE OUTPUT
+        # Unions failing row indices across Stage 1, Stage 2, and type-mismatch checks so
+        # one record violating multiple rules is counted only ONCE, then writes quarantine Parquet.
         combined = stage1_idx | stage2_idx | type_idx
         rejected_by_dataset[dataset_name] = combined
 
@@ -866,9 +1003,18 @@ def run_quality_gated_stage2_to_stage3(
         batch_id=batch_id,
         max_failure_rate_percent=max_failure_rate_percent,
     )
+    gate_report = replace(
+        gate_report,
+        transformation_run_id=transformation_run_id,
+        transformation_status="SUCCESS" if gate_report.stage3_allowed else "REJECTED",
+        transformation_timestamp=transformation_started,
+    )
     if quality_gate_log_path is not None:
         write_quality_gate_log(gate_report, Path(quality_gate_log_path))
 
+    # PRESENTATION: QUALITY GATE - BATCH REJECTION HANDLING (STAGE 3 SKIPPED)
+    # When any dataset exceeds 0.5%, Stage 3 is skipped completely: no CSV or SQLite outputs
+    # are modified, quarantine Parquet files are preserved, and the rejection is logged.
     # 5. If REJECTED: log, preserve quarantine, skip Stage 3 completely.
     if not gate_report.stage3_allowed:
         if transform_log_path is not None:
@@ -876,7 +1022,7 @@ def run_quality_gated_stage2_to_stage3(
                 ev = gate_report.datasets[name]
                 transform_logger.log_transformation(
                     name,
-                    run_id=run_id,
+                    run_id=transformation_run_id,
                     batch_id=batch_id,
                     input_file=raw_paths[name],
                     output_file=processed_dir / f"{name}.parquet",
@@ -891,7 +1037,7 @@ def run_quality_gated_stage2_to_stage3(
                 )
         return QualityGatedBatchResult(
             batch_id=batch_id,
-            run_id=run_id,
+            run_id=transformation_run_id,
             quality_gate_report=gate_report,
             quarantine_paths=quarantine_paths,
             b01_result=None,
@@ -901,7 +1047,8 @@ def run_quality_gated_stage2_to_stage3(
 
     # 6. If PASSED (all datasets <= 0.5%): write validated accepted records to processed_dir,
     #    bind SHA-256 fingerprints to those exact accepted-only Parquet files,
-    #    run B-01 using accepted buyers & properties, and execute Stage 3 CSV loading.
+    #    run B-01 using accepted buyers & properties, persist Stage 2 handover metadata,
+    #    and execute Stage 3 CSV loading with a distinct load_run_id.
     for name in LOGICAL_DATASETS:
         pq.write_table(
             accepted_tables[name],
@@ -910,33 +1057,81 @@ def run_quality_gated_stage2_to_stage3(
         )
     gate_report = bind_processed_directory_fingerprints(gate_report, processed_dir)
 
-    with tempfile.TemporaryDirectory(prefix="teraguide_b01_") as tmp_dir:
-        tmp_raw = Path(tmp_dir)
-        for name in ("property_listings", "buyer_listings"):
+    try:
+        with tempfile.TemporaryDirectory(prefix="teraguide_b01_") as tmp_dir:
+            tmp_raw = Path(tmp_dir)
+            for name in ("property_listings", "buyer_listings"):
+                pq.write_table(
+                    accepted_tables[name],
+                    tmp_raw / raw_paths[name].name,
+                    compression="snappy",
+                )
+            # Pass raw transactions so B-01 quarantines any <= 0.5% unmatched transactions
+            # with exact exclusion_reason while reconciling Input = Integrated + Quarantined.
             pq.write_table(
-                accepted_tables[name],
-                tmp_raw / raw_paths[name].name,
+                tx_table,
+                tmp_raw / raw_paths["transaction_listings"].name,
                 compression="snappy",
             )
-        # Pass raw transactions so B-01 quarantines any <= 0.5% unmatched transactions
-        # with exact exclusion_reason while reconciling Input = Integrated + Quarantined.
-        pq.write_table(
-            tx_table,
-            tmp_raw / raw_paths["transaction_listings"].name,
-            compression="snappy",
-        )
-        b01_result = transform_business.transform_business(
-            batch_id,
-            raw_dir=tmp_raw,
-            processed_dir=processed_dir,
-            quarantine_dir=quarantine_dir,
-        )
-        quarantine_paths["integrated_transactions"] = b01_result.quarantine_path
+            b01_result = transform_business.transform_business(
+                batch_id,
+                raw_dir=tmp_raw,
+                processed_dir=processed_dir,
+                quarantine_dir=quarantine_dir,
+            )
+            quarantine_paths["integrated_transactions"] = b01_result.quarantine_path
+    except Exception as exc:
+        if transform_log_path is not None:
+            transform_logger.log_transformation(
+                "integrated_transactions",
+                run_id=transformation_run_id,
+                batch_id=batch_id,
+                input_file=raw_paths["transaction_listings"],
+                output_file=processed_dir / "integrated_transactions.parquet",
+                status="FAILED",
+                records_read=tx_table.num_rows,
+                records_output=0,
+                records_rejected=tx_table.num_rows,
+                rules_applied=("B-01",),
+                error_code=type(exc).__name__.upper(),
+                error_message=str(exc),
+                log_path=transform_log_path,
+            )
+        raise
+
+    processed_files = {
+        name: str(processed_dir / f"{name}.parquet") for name in LOGICAL_DATASETS
+    }
+    processed_files["integrated_transactions"] = str(b01_result.integrated_path)
+    gate_report = replace(
+        gate_report,
+        transformation_run_id=transformation_run_id,
+        transformation_status="SUCCESS",
+        transformation_timestamp=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        processed_files=processed_files,
+        b01_output_path=str(b01_result.integrated_path),
+    )
+    write_stage2_handover(gate_report, processed_dir)
 
     if transform_log_path is not None:
+        for name in LOGICAL_DATASETS:
+            ev = gate_report.datasets[name]
+            transform_logger.log_transformation(
+                name,
+                run_id=transformation_run_id,
+                batch_id=batch_id,
+                input_file=raw_paths[name],
+                output_file=processed_dir / f"{name}.parquet",
+                status="SUCCESS",
+                records_read=ev.total_input_records,
+                records_output=ev.accepted_records,
+                records_rejected=ev.rejected_records,
+                validation_report=validation_reports[name],
+                log_path=transform_log_path,
+            )
         transform_logger.log_transformation(
             "integrated_transactions",
-            run_id=run_id,
+            run_id=transformation_run_id,
             batch_id=batch_id,
             input_file=raw_paths["transaction_listings"],
             output_file=b01_result.integrated_path,
@@ -948,13 +1143,14 @@ def run_quality_gated_stage2_to_stage3(
             log_path=transform_log_path,
         )
 
+    stage3_load_run_id = str(uuid.uuid4())
     stage3_results = tuple(
         load.load_all(
             processed_dir=processed_dir,
             loaded_dir=loaded_dir,
             log_path=load_log_path if load_log_path is not None else load.DEFAULT_LOG_PATH,
-            load_run_id=run_id,
-            transformation_run_id=run_id,
+            load_run_id=stage3_load_run_id,
+            transformation_run_id=transformation_run_id,
             batch_id=batch_id,
             storage_adapter=storage_adapter,
             quality_gate_report=gate_report,
@@ -962,7 +1158,7 @@ def run_quality_gated_stage2_to_stage3(
     )
     return QualityGatedBatchResult(
         batch_id=batch_id,
-        run_id=run_id,
+        run_id=transformation_run_id,
         quality_gate_report=gate_report,
         quarantine_paths=quarantine_paths,
         b01_result=b01_result,

@@ -29,6 +29,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import load_logger
+import load_sqlite
 import load_validation
 import quality_gate
 
@@ -614,6 +615,17 @@ def load_all(
 
     datasets = discover_datasets_to_load(processed_dir)
 
+    resolved_transformation_run_id = transformation_run_id
+    if not resolved_transformation_run_id and effective_gate_report.transformation_run_id:
+        resolved_transformation_run_id = effective_gate_report.transformation_run_id
+    if not resolved_transformation_run_id:
+        handover = quality_gate.read_verified_stage2_handover(
+            processed_dir,
+            batch_id=batch_id,
+        )
+        if handover is not None:
+            resolved_transformation_run_id = handover["transformation_run_id"]
+
     results: list[LoadResult] = []
     loaded_tables: dict[str, pa.Table] = {}
 
@@ -624,7 +636,7 @@ def load_all(
             loaded_dir=loaded_dir,
             log_path=log_path,
             load_run_id=run_id,
-            transformation_run_id=transformation_run_id,
+            transformation_run_id=resolved_transformation_run_id,
             batch_id=batch_id,
             code_version=code_version,
             reference_tables=loaded_tables,
@@ -667,6 +679,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Destination directory for Stage 3 CSV outputs (default: data/loaded).",
     )
     parser.add_argument(
+        "--target",
+        choices=("csv", "sqlite", "both"),
+        default="csv",
+        help="Stage 3 target output: csv (default), sqlite, or both.",
+    )
+    parser.add_argument(
+        "--sqlite-path",
+        type=Path,
+        default=load_sqlite.DEFAULT_SQLITE_PATH,
+        help="Path to SQLite reporting database when --target is sqlite or both.",
+    )
+    parser.add_argument(
         "--log-path",
         type=Path,
         default=DEFAULT_LOG_PATH,
@@ -690,6 +714,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.dataset and args.target in ("sqlite", "both"):
+            raise ValueError(
+                "--dataset cannot be combined with --target sqlite or --target both "
+                "because SQLite loading always performs a whole-batch full reload across "
+                "all core reporting tables."
+            )
+
         gate_report = quality_gate.evaluate_processed_directory_quality_gate(
             args.processed_dir,
             batch_id=args.batch_id,
@@ -721,10 +752,22 @@ def main(argv: list[str] | None = None) -> int:
             )
             raise quality_gate.QualityGateRejectedError(gate_report)
 
-        if args.dataset:
-            results = [
-                load_dataset(
-                    args.dataset,
+        if args.target in ("csv", "both"):
+            if args.dataset:
+                results = [
+                    load_dataset(
+                        args.dataset,
+                        processed_dir=args.processed_dir,
+                        loaded_dir=args.loaded_dir,
+                        log_path=args.log_path,
+                        load_run_id=args.run_id,
+                        transformation_run_id=args.transformation_run_id,
+                        batch_id=args.batch_id,
+                        quality_gate_report=gate_report,
+                    )
+                ]
+            else:
+                results = load_all(
                     processed_dir=args.processed_dir,
                     loaded_dir=args.loaded_dir,
                     log_path=args.log_path,
@@ -733,30 +776,37 @@ def main(argv: list[str] | None = None) -> int:
                     batch_id=args.batch_id,
                     quality_gate_report=gate_report,
                 )
-            ]
-        else:
-            results = load_all(
+
+            for res in results:
+                print(
+                    f"{res.dataset_name}: SUCCESS | input={res.input_rows} exported={res.exported_rows} "
+                    f"new={res.new_rows} existing_matched={res.matching_rows} -> {res.output_path}"
+                )
+
+        if args.target in ("sqlite", "both"):
+            sqlite_res = load_sqlite.load_sqlite_all(
                 processed_dir=args.processed_dir,
-                loaded_dir=args.loaded_dir,
-                log_path=args.log_path,
+                db_path=args.sqlite_path,
+                batch_id=args.batch_id,
                 load_run_id=args.run_id,
                 transformation_run_id=args.transformation_run_id,
-                batch_id=args.batch_id,
+                log_path=args.log_path,
                 quality_gate_report=gate_report,
             )
-
-        for res in results:
-            print(
-                f"{res.dataset_name}: SUCCESS | input={res.input_rows} exported={res.exported_rows} "
-                f"new={res.new_rows} existing_matched={res.matching_rows} -> {res.output_path}"
-            )
+            for tbl in sqlite_res.table_results:
+                print(
+                    f"sqlite.{tbl.table_name}: SUCCESS | input={tbl.input_rows} "
+                    f"loaded={tbl.loaded_rows} -> {sqlite_res.db_path}"
+                )
         return 0
     except quality_gate.QualityGateRejectedError as exc:
-        print(exc.report.format_console_report(), file=sys.stderr)
+        if exc.report is not None:
+            print(exc.report.format_console_report(), file=sys.stderr)
         print(f"Stage 3 load rejected by quality gate: {exc}", file=sys.stderr)
         return 1
     except (
         LoadError,
+        load_sqlite.SQLiteLoadError,
         load_validation.LoadValidationError,
         load_logger.LoadLoggingError,
         FileNotFoundError,

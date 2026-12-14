@@ -34,6 +34,11 @@ class ThresholdScenarioSpec:
     expected_decision: str  # "PASS" or "REJECT"
 
 
+# PRESENTATION: CONTROLLED 0.5% THRESHOLD SCENARIOS (SYNTHETIC DUMMY DATA ONLY)
+# Demonstrates exact boundary behavior without touching production MongoDB or data/raw/:
+# - A: 0/1000 (0.00%) PASS     | B: 5/1000 (0.50% boundary) PASS
+# - C: 6/1000 (0.60%) REJECT   | D: 2/500  (0.40%) PASS
+# - E: 3/500  (0.60%) REJECT
 REQUIRED_THRESHOLD_SCENARIOS: tuple[ThresholdScenarioSpec, ...] = (
     ThresholdScenarioSpec(
         scenario_id="A",

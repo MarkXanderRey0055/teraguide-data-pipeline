@@ -397,6 +397,8 @@ def run_quality_gated_pipeline(
         tx_table, tx_combined_rejected_idx
     )
 
+    # PRESENTATION: SAMPLE DEMO - QUALITY GATE EVALUATION & STAGE 3 SKIP ON REJECT
+    # Uses the exact same 0.5% quality_gate rules as production (no hardcoded PASS/FAIL).
     # Evaluate the 0.5% batch-wide data quality gate per dataset using exact deduplicated counts.
     dataset_evaluations = {
         name: quality_gate.evaluate_dataset_quality(
@@ -414,6 +416,7 @@ def run_quality_gated_pipeline(
     )
     quality_gate.write_quality_gate_log(gate_report, gate_log)
 
+    # PRESENTATION: SAMPLE DEMO - REJECTED BATCH PRESERVES QUARANTINE & SKIPS STAGE 3
     # If the batch is REJECTED by the 0.5% gate:
     # - Preserve validation & quarantine artifacts (including B-01 unmatched quarantine if requested)
     # - Skip Stage 3 completely (never call load.load_all / load_dataset)
@@ -636,6 +639,11 @@ def run_success_scenario(
     )
 
 
+# PRESENTATION: CONTROLLED FAILURE DEMONSTRATION (SAMPLE DATA ONLY — NOT PRODUCTION DB)
+# Runs intentionally invalid CSVs in data/sample/*_failed.csv (e.g., missing location,
+# non-numeric price, null/duplicate buyer userId, and unmatched TXN-F001/F002/F003) to
+# demonstrate Stage 2 quarantine, B-01 exclusion reasons, 0.5% batch rejection, and Stage 3 skip.
+# Isolated outputs go to data/sample_staging/failed/quarantine/ (production DB is never touched).
 def run_failed_scenario(
     *,
     sample_dir: Path = DEFAULT_SAMPLE_DIR,

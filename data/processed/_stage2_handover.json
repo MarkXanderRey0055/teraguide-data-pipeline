@@ -1,0 +1,63 @@
+{
+  "timestamp": "2026-12-12T16:16:12.828701Z",
+  "batch_id": "BATCH_20261213_LINEAGE_DEMO",
+  "transformation_run_id": "a269b1db-6b65-42a8-b2ba-ae0c30da85d6",
+  "transformation_status": "SUCCESS",
+  "transformation_timestamp": "2026-12-12T16:16:12.828614Z",
+  "max_failure_rate_percent": 0.5,
+  "batch_decision": "PASS",
+  "quality_gate_decision": "PASS",
+  "stage3_allowed": true,
+  "failed_datasets": [],
+  "reason": "All datasets are within the 0.5% failure threshold.",
+  "dataset_fingerprints": {
+    "property_listings": "f6b30ac061dd7ead92ddd4a51b590616c58c8d1610bf26305aa17aeff800ce80",
+    "buyer_listings": "b9a99f4c617335631bb3d4a5bddd1930613a72f90466a215f8440192d1d935b8",
+    "transaction_listings": "ad81ff096cbac20bb3dd929fe62aec267a5eea1668ae5412ff071195fc7559cf"
+  },
+  "processed_files": {
+    "property_listings": "data/processed/property_listings.parquet",
+    "buyer_listings": "data/processed/buyer_listings.parquet",
+    "transaction_listings": "data/processed/transaction_listings.parquet",
+    "integrated_transactions": "data/processed/integrated_transactions.parquet"
+  },
+  "b01_output_path": "data/processed/integrated_transactions.parquet",
+  "datasets": {
+    "property_listings": {
+      "dataset_name": "property_listings",
+      "total_input_records": 12,
+      "rejected_records": 0,
+      "accepted_records": 12,
+      "failure_rate_percent": 0.0,
+      "max_failure_rate_percent": 0.5,
+      "max_allowed_rejected": 0,
+      "decision": "PASS",
+      "empty_dataset": false,
+      "reason": "0/12 (0.0000%) <= 0.5% threshold."
+    },
+    "buyer_listings": {
+      "dataset_name": "buyer_listings",
+      "total_input_records": 12,
+      "rejected_records": 0,
+      "accepted_records": 12,
+      "failure_rate_percent": 0.0,
+      "max_failure_rate_percent": 0.5,
+      "max_allowed_rejected": 0,
+      "decision": "PASS",
+      "empty_dataset": false,
+      "reason": "0/12 (0.0000%) <= 0.5% threshold."
+    },
+    "transaction_listings": {
+      "dataset_name": "transaction_listings",
+      "total_input_records": 3,
+      "rejected_records": 0,
+      "accepted_records": 3,
+      "failure_rate_percent": 0.0,
+      "max_failure_rate_percent": 0.5,
+      "max_allowed_rejected": 0,
+      "decision": "PASS",
+      "empty_dataset": false,
+      "reason": "0/3 (0.0000%) <= 0.5% threshold."
+    }
+  }
+}

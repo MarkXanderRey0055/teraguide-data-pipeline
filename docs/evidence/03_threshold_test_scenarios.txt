@@ -1,0 +1,155 @@
+# Genuine Terminal Text Evidence (Isolated Execution — No Live MongoDB)
+# Captured At (UTC): 2026-12-12T12:28:41.847487Z
+# Command: .venv/bin/python -m src.sample_demo --threshold-test
+# Exit Code: 0 (Expected: 0)
+========================================================================
+
+
+============================================================
+  DUMMY DATASET 0.5% QUALITY-GATE THRESHOLD DEMONSTRATION
+============================================================
+
+--- Scenario A: 1,000 records per dataset, 0 failed (0.00%) ---
+=== ETL DATA QUALITY GATE ===
+Threshold: 0.5%
+
+property_listings:
+  Input: 1000
+  Rejected: 0
+  Failure rate: 0.00%
+  Decision: PASS
+
+buyer_listings:
+  Input: 1000
+  Rejected: 0
+  Failure rate: 0.00%
+  Decision: PASS
+
+transaction_listings:
+  Input: 1000
+  Rejected: 0
+  Failure rate: 0.00%
+  Decision: PASS
+
+BATCH DECISION: PASS
+Reason: All datasets are within the 0.5% failure threshold.
+
+Stage 3 Loading: ALLOWED
+Stage 3 Output Files Loaded: 4 CSV files
+Verification: expected=PASS, actual=PASS [MATCHED EXPECTED]
+
+--- Scenario B: 1,000 records per dataset, 5 failed in property_listings (0.50% exact boundary) ---
+=== ETL DATA QUALITY GATE ===
+Threshold: 0.5%
+
+property_listings:
+  Input: 1000
+  Rejected: 5
+  Failure rate: 0.50%
+  Decision: PASS
+
+buyer_listings:
+  Input: 1000
+  Rejected: 0
+  Failure rate: 0.00%
+  Decision: PASS
+
+transaction_listings:
+  Input: 1000
+  Rejected: 0
+  Failure rate: 0.00%
+  Decision: PASS
+
+BATCH DECISION: PASS
+Reason: All datasets are within the 0.5% failure threshold.
+
+Stage 3 Loading: ALLOWED
+Stage 3 Output Files Loaded: 4 CSV files
+Verification: expected=PASS, actual=PASS [MATCHED EXPECTED]
+
+--- Scenario C: 1,000 records per dataset, 6 failed in buyer_listings (0.60% > 0.5%) ---
+=== ETL DATA QUALITY GATE ===
+Threshold: 0.5%
+
+property_listings:
+  Input: 1000
+  Rejected: 3
+  Failure rate: 0.30%
+  Decision: PASS
+
+buyer_listings:
+  Input: 1000
+  Rejected: 6
+  Failure rate: 0.60%
+  Decision: REJECT
+
+transaction_listings:
+  Input: 1000
+  Rejected: 5
+  Failure rate: 0.50%
+  Decision: PASS
+
+BATCH DECISION: REJECT
+Reason: buyer_listings exceeded the 0.5% failure threshold.
+
+Stage 3 Loading: SKIPPED
+Stage 3 Output Files: NONE (Stage 3 skipped)
+Verification: expected=REJECT, actual=REJECT [MATCHED EXPECTED]
+
+--- Scenario D: 500 records per dataset, 2 failed per dataset (0.40% <= 0.5%) ---
+=== ETL DATA QUALITY GATE ===
+Threshold: 0.5%
+
+property_listings:
+  Input: 500
+  Rejected: 2
+  Failure rate: 0.40%
+  Decision: PASS
+
+buyer_listings:
+  Input: 500
+  Rejected: 2
+  Failure rate: 0.40%
+  Decision: PASS
+
+transaction_listings:
+  Input: 500
+  Rejected: 2
+  Failure rate: 0.40%
+  Decision: PASS
+
+BATCH DECISION: PASS
+Reason: All datasets are within the 0.5% failure threshold.
+
+Stage 3 Loading: ALLOWED
+Stage 3 Output Files Loaded: 4 CSV files
+Verification: expected=PASS, actual=PASS [MATCHED EXPECTED]
+
+--- Scenario E: 500 records per dataset, 3 failed in transaction_listings (0.60% > 0.5%) ---
+=== ETL DATA QUALITY GATE ===
+Threshold: 0.5%
+
+property_listings:
+  Input: 500
+  Rejected: 0
+  Failure rate: 0.00%
+  Decision: PASS
+
+buyer_listings:
+  Input: 500
+  Rejected: 0
+  Failure rate: 0.00%
+  Decision: PASS
+
+transaction_listings:
+  Input: 500
+  Rejected: 3
+  Failure rate: 0.60%
+  Decision: REJECT
+
+BATCH DECISION: REJECT
+Reason: transaction_listings exceeded the 0.5% failure threshold.
+
+Stage 3 Loading: SKIPPED
+Stage 3 Output Files: NONE (Stage 3 skipped)
+Verification: expected=REJECT, actual=REJECT [MATCHED EXPECTED]

@@ -6,7 +6,11 @@ This document defines the **Stage 3: Data Load** specification and implemented C
 
 This pipeline is **batch only**. Data is loaded in bounded batches; streaming, micro-batch, and real-time loading are out of scope. Stage 3 consumes **only** the processed Parquet outputs handed over from Stage 2 (`data/processed/`) and never connects to MongoDB Atlas, reads from `data/raw/`, or performs new extraction, data cleaning, standardization, or business transformations.
 
-The project group has selected **CSV file storage (`data/loaded/{dataset_name}.csv`)** as the Stage 3 target storage format rather than a relational database server.
+The project group supports **two Stage 3 output targets**:
+1. **CSV file storage (`data/loaded/{dataset_name}.csv`)** via `src/load.py` (default CLI target, preserved for backward compatibility).
+2. **SQLite reporting database (`data/loaded/teraguide_reporting.db`)** via `src/load_sqlite.py` and `python -m src.load --target sqlite|both` (whole-batch transactional `FULL RELOAD` with `PRAGMA foreign_keys = ON`, 4 core reporting tables + `load_log` + `rejected_records`).
+
+MongoDB remains the operational application database; SQLite is strictly the downstream reporting target of Stage 3.
 
 ---
 
@@ -17,7 +21,7 @@ To distinguish implemented repository behavior from proposed operational policie
 | Status | Meaning |
 |---|---|
 | **Implemented (Stage 1 / Stage 2)** | Verified extraction and transformation modules (`src/extract.py`, `src/transform.py`, `src/transform_validation.py`, `src/transform_logger.py`, `src/transform_business.py`). |
-| **Implemented (Stage 3 CSV Loader & 0.5% Quality Gate)** | Implemented and tested in `src/load.py`, `src/load_validation.py`, `src/load_logger.py`, `src/quality_gate.py`, `src/sample_demo.py`, `src/dummy_threshold_data.py`, `tests/test_load.py`, `tests/test_quality_gate.py`, and `tests/test_sample_demo.py`. |
+| **Implemented (Stage 3 CSV & SQLite Loaders + 0.5% Quality Gate)** | Implemented and tested in `src/load.py`, `src/load_sqlite.py`, `src/load_validation.py`, `src/load_logger.py`, `src/quality_gate.py`, `src/sample_demo.py`, `src/dummy_threshold_data.py`, `tests/test_load.py`, `tests/test_load_sqlite.py`, `tests/test_quality_gate.py`, and `tests/test_sample_demo.py`. |
 | **Not Applicable to CSV (Adapted in Tests)** | Relational database features from `lab-5.pdf` (live DBMS connections, SQL DDL constraints, multi-table ACID transactions) that do not literally exist in flat CSV files; adapted and tested via `CSVStorageAdapter` and `MockTransactionalStorageAdapter`. |
 | **Proposed / Pending Policy** | Operational governance policies (such as automated scheduling, log retention periods, manual review sign-off workflows, automatic retries, or target backups) not yet automated in code. |
 
@@ -49,14 +53,30 @@ Stage 2 quarantine files (`data/quarantine/{batch_id}_{dataset}.parquet` and `da
 
 ### 1.2 Target System
 
-| Attribute | Status | Details |
+| Attribute | CSV Target (Implemented) | SQLite Reporting Target (Implemented) |
 |---|---|---|
-| **Target Storage Type** | **Implemented** | File-based CSV storage (`UTF-8` encoded, comma-delimited files with header row). Not a relational database server. |
-| **Database Management System (DBMS)** | **None (File-Based CSV)** | No PostgreSQL, MySQL, SQLite, or cloud data warehouse server is used. |
-| **Target Directory & File Naming** | **Implemented** | `data/loaded/{dataset_name}.csv` (configurable via `--loaded-dir` or `LOADED_DATA_DIR`). |
-| **Target Output Files** | **Implemented** | `data/loaded/property_listings.csv`, `data/loaded/buyer_listings.csv`, `data/loaded/transaction_listings.csv`, and (when B-01 output is present) `data/loaded/integrated_transactions.csv`. |
+| **Target Storage Type** | File-based CSV (`UTF-8`, comma-delimited) | Embedded relational database (`sqlite3`, `PRAGMA foreign_keys = ON`) |
+| **Target Location** | `data/loaded/{dataset_name}.csv` (`--loaded-dir` / `LOADED_DATA_DIR`) | `data/loaded/teraguide_reporting.db` (`--sqlite-path` / `SQLITE_DB_PATH`) |
+| **Core Outputs / Tables** | `property_listings.csv`, `buyer_listings.csv`, `transaction_listings.csv`, `integrated_transactions.csv` | `properties`, `buyers`, `transactions`, `integrated_transactions` |
+| **Audit / Metadata Tables** | JSONL log (`logs/loading/load_log.jsonl`) | `load_log`, `rejected_records` (+ mirrored JSONL `logs/loading/load_log.jsonl`) |
+| **Transaction Scope** | Per-file atomic `os.replace` after `.tmp` verification | Whole-batch `BEGIN IMMEDIATE ... COMMIT` / `ROLLBACK` across all 4 core tables |
 
-Because CSV is flat file storage rather than a DBMS, relational catalog schemas, server-enforced SQL constraints, and database user roles do not exist at the storage layer. Instead, schema conformance, key uniqueness, referential integrity, batch-wide quality-gate enforcement, and post-write value verification are enforced in Python by `src/quality_gate.py` and `src/load_validation.py` before any CSV file is published.
+Both targets enforce the exact same 0.5% batch-wide quality gate (`quality_gate.verify_quality_gate_report()`) and Stage 3 pre-load validation (`src/load_validation.py`) before writing.
+
+#### SQLite Reporting Schema (`src/load_sqlite.py`)
+
+- **Column Naming:** Preserves exact Stage 2 camelCase column names (`_id`, `userId`, `buyerId`, `propertyId`, `createdAt`, `updatedAt`, `completedAt`, etc.) plus three explicit load-lineage columns (`load_batch_id`, `load_run_id`, `loaded_at`) on each of the four core reporting tables. Timestamps (`timestamp[us]`) are stored as ISO 8601 `TEXT`.
+- **Primary & Foreign Keys (`PRAGMA foreign_keys = ON`):**
+  - `properties(_id TEXT PRIMARY KEY NOT NULL)`
+  - `buyers(_id TEXT PRIMARY KEY NOT NULL, userId TEXT NOT NULL UNIQUE)`
+  - `transactions(_id TEXT PRIMARY KEY NOT NULL, buyerId REFERENCES buyers(userId), propertyId REFERENCES properties(_id))`
+  - `integrated_transactions(_id TEXT PRIMARY KEY NOT NULL, buyerId REFERENCES buyers(userId), propertyId REFERENCES properties(_id))` (loaded directly from Stage 2 B-01 output without repeating B-01 joins)
+- **Transactional Full Reload & Audit Persistence:** Inside `BEGIN IMMEDIATE`, Stage 3 deletes children before parents (`integrated_transactions` -> `transactions` -> `buyers` -> `properties`), inserts parents before children (`properties` -> `buyers` -> `transactions` -> `integrated_transactions`), runs post-load `PRAGMA foreign_key_check`, row-count reconciliation, PK uniqueness, and required `NOT NULL` checks, then commits. Historical `load_log` and `rejected_records` rows are never deleted on full reload; a partial unique index prevents reloading a `batch_id` that already finished with `SUCCESS` (`DuplicateBatchError`), while a previously `FAILED` batch may be safely rerun. If any error occurs before commit, `ROLLBACK` preserves all prior reporting data and records the failure in a separate transaction.
+- **Dual-Target (`--target both`) Execution & Atomicity Caveat:** When invoked with `--target both`, `src/load.py` executes CSV export **first** and SQLite full reload **second**. The two targets do **not** share a single atomic transaction: if CSV publication succeeds and the subsequent SQLite load fails (for example, due to a duplicate `batch_id` or a SQLite I/O error), the newly published CSV files in `data/loaded/` remain updated while SQLite rolls back to its previous reporting snapshot and logs the failure/rejection. In addition, `--dataset` is supported only with `--target csv` and is rejected when combined with `--target sqlite` or `--target both` because SQLite always performs a whole-batch full reload across all core reporting tables.
+- **Stage 2 → Stage 3 Lineage Handover (`batch_id`, `transformation_run_id`, `load_run_id`):**
+  - `batch_id` identifies the logical ETL batch; `transformation_run_id` is a single UUID generated at the start of Stage 2 (`quality_gate.run_quality_gated_stage2_to_stage3`) and shared across all datasets + B-01 in that run; `load_run_id` is a separate UUID generated at the start of Stage 3.
+  - When Stage 2 passes the 0.5% quality gate, `BatchQualityGateReport` and `data/processed/_stage2_handover.json` persist `batch_id`, `transformation_run_id`, `transformation_status`, `quality_gate_decision`, `processed_files`, `b01_output_path`, `transformation_timestamp`, and SHA-256 `dataset_fingerprints`.
+  - Stage 3 (`src/load.py` and `src/load_sqlite.py`) adopts `transformation_run_id` only when the handover passes live SHA-256 and `batch_id` verification (never bypassing `verify_quality_gate_report()`), and writes the same `batch_id`, `transformation_run_id`, and `load_run_id` across all four core table entries in `load_log`. Historical `load_log` rows with `transformation_run_id IS NULL` remain readable without migration.
 
 ### 1.3 Load Method
 
@@ -74,9 +94,12 @@ Because CSV is flat file storage rather than a DBMS, relational catalog schemas,
 #### Supported Command-Line Interface (`src/load.py` & `src/sample_demo.py`)
 
 ```bash
-# Load all available Stage 2 datasets (enforces 0.5% batch-wide quality gate)
+# Load all available Stage 2 datasets into CSV (default), SQLite, or both
 .venv/bin/python -m src.load
 .venv/bin/python -m src.load --all
+.venv/bin/python -m src.load --target sqlite --batch-id BATCH_20261212
+.venv/bin/python -m src.load --target both --batch-id BATCH_20261212
+.venv/bin/python -m src.load_sqlite --batch-id BATCH_20261212
 
 # Load a single dataset (still enforces the 0.5% batch-wide quality gate across all 3 base datasets)
 .venv/bin/python -m src.load --dataset property_listings
@@ -134,7 +157,7 @@ In Stage 3 CSV storage, each target table is materialized as a deterministic CSV
 | `transaction_listings.csv` | Fact CSV (Normalized) | `_id` | `buyerId -> buyer_listings.userId`; `propertyId -> property_listings._id` | `_id` present, non-null, unique; `buyerId` and `propertyId` non-null and matched against available parent datasets | Transaction records exported from `transaction_listings.parquet`. |
 | `integrated_transactions.csv` | Fact CSV (Approved B-01 Integrated) | `_id` | `buyerId -> buyer_listings.userId` (`buyerId == buyer_userId`); `propertyId -> property_listings._id` | Exact 29-column B-01 `INTEGRATED_SCHEMA` order and types; `_id` unique; `buyerId`, `propertyId`, `buyer_userId` non-null | Enriched B-01 transaction records exported when `integrated_transactions.parquet` exists. |
 
-> **Note on `buyer_listings` Keys:** `_id` is validated as the primary document identifier (`L-PK-001`), while `userId` is validated as a required, non-null, unique foreign-key reference key (`L-UNIQUE-001`) to support the verified Stage 2 B-01 relationship `transactions.buyerId -> buyers.userId`. These checks are enforced in Python by `src/load_validation.py` rather than by SQL DDL constraints.
+> **Note on `buyer_listings` Keys:** `_id` is validated as the primary document identifier (`L-PK-001`), while `userId` is validated as a required, non-null, unique foreign-key reference key (`L-UNIQUE-001`) to support the verified Stage 2 B-01 relationship `transactions.buyerId -> buyers.userId`. For the CSV target, these checks are enforced in Python by `src/load_validation.py`; for the SQLite reporting target (`src/load_sqlite.py`), they are enforced both by `src/load_validation.py` and by SQLite DDL (`_id TEXT PRIMARY KEY NOT NULL`, `userId TEXT NOT NULL UNIQUE`, and `FOREIGN KEY` constraints with `PRAGMA foreign_keys = ON`).
 
 ### 2.2 `data/loaded/integrated_transactions.csv` (Approved B-01 Output — 29 Columns)
 

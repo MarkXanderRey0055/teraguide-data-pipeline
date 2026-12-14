@@ -1,0 +1,57 @@
+# Genuine Terminal Text Evidence — Controlled Final Demonstration of transformation_run_id
+# Captured At (UTC): 2026-12-12T16:16:42.510270Z
+# Raw Snapshot Used: data/raw/*_20261019T020004Z.parquet (No MongoDB connection)
+# Batch ID: BATCH_20261213_LINEAGE_DEMO
+# Target DB: data/loaded/teraguide_reporting.db
+========================================================================
+
+=== 1. STAGE 2 HANDOVER & SHA-256 VERIFICATION ===
+Batch ID              : BATCH_20261213_LINEAGE_DEMO
+Transformation Run ID : a269b1db-6b65-42a8-b2ba-ae0c30da85d6 (valid UUIDv4)
+Transformation Status : SUCCESS
+Quality Gate Decision : PASS
+Transformation Time   : 2026-12-12T16:16:12.828614Z
+B-01 Output Path      : data/processed/integrated_transactions.parquet
+SHA-256 [buyer_listings      ]: b9a99f4c617335631bb3d4a5bddd1930613a72f90466a215f8440192d1d935b8
+SHA-256 [property_listings   ]: f6b30ac061dd7ead92ddd4a51b590616c58c8d1610bf26305aa17aeff800ce80
+SHA-256 [transaction_listings]: ad81ff096cbac20bb3dd929fe62aec267a5eea1668ae5412ff071195fc7559cf
+
+=== 2. SQLITE TABLE RECONCILIATION & FOREIGN-KEY CHECK ===
+PRAGMA foreign_keys       : 1
+PRAGMA foreign_key_check  : []
+  properties               | Stage2_Parquet= 12 | SQLite= 12 | Reconciled=OK
+  buyers                   | Stage2_Parquet= 12 | SQLite= 12 | Reconciled=OK
+  transactions             | Stage2_Parquet=  3 | SQLite=  3 | Reconciled=OK
+  integrated_transactions  | Stage2_Parquet=  3 | SQLite=  3 | Reconciled=OK
+
+=== 3. NEW BATCH load_log TRACEABILITY ===
+  {'log_id': 5, 'batch_id': 'BATCH_20261213_LINEAGE_DEMO', 'transformation_run_id': 'a269b1db-6b65-42a8-b2ba-ae0c30da85d6', 'load_run_id': '1817ed9b-9038-4a0d-83b4-d25c510a80ce', 'table_name': 'properties', 'input_record_count': 12, 'loaded_record_count': 12, 'validation_status': 'PASSED', 'final_load_status': 'SUCCESS', 'end_timestamp': '2026-12-12T16:16:23.335296Z'}
+  {'log_id': 6, 'batch_id': 'BATCH_20261213_LINEAGE_DEMO', 'transformation_run_id': 'a269b1db-6b65-42a8-b2ba-ae0c30da85d6', 'load_run_id': '1817ed9b-9038-4a0d-83b4-d25c510a80ce', 'table_name': 'buyers', 'input_record_count': 12, 'loaded_record_count': 12, 'validation_status': 'PASSED', 'final_load_status': 'SUCCESS', 'end_timestamp': '2026-12-12T16:16:23.335296Z'}
+  {'log_id': 7, 'batch_id': 'BATCH_20261213_LINEAGE_DEMO', 'transformation_run_id': 'a269b1db-6b65-42a8-b2ba-ae0c30da85d6', 'load_run_id': '1817ed9b-9038-4a0d-83b4-d25c510a80ce', 'table_name': 'transactions', 'input_record_count': 3, 'loaded_record_count': 3, 'validation_status': 'PASSED', 'final_load_status': 'SUCCESS', 'end_timestamp': '2026-12-12T16:16:23.335296Z'}
+  {'log_id': 8, 'batch_id': 'BATCH_20261213_LINEAGE_DEMO', 'transformation_run_id': 'a269b1db-6b65-42a8-b2ba-ae0c30da85d6', 'load_run_id': '1817ed9b-9038-4a0d-83b4-d25c510a80ce', 'table_name': 'integrated_transactions', 'input_record_count': 3, 'loaded_record_count': 3, 'validation_status': 'PASSED', 'final_load_status': 'SUCCESS', 'end_timestamp': '2026-12-12T16:16:23.335296Z'}
+Shared Load Run ID    : 1817ed9b-9038-4a0d-83b4-d25c510a80ce (distinct from transformation_run_id: True)
+
+=== 4. HISTORICAL load_log PRESERVATION CHECK ===
+Historical batch 'BATCH_20261019T020004Z': 4 rows preserved (all transformation_run_id=None)
+Total load_log rows in DB: 8
+
+=== 5. STREAMLIT DASHBOARD READ-ONLY VERIFICATION ===
+Overview Metrics:
+  Total Properties            : 12
+  Total Buyers                : 12
+  Total Transactions          : 3
+  Total Transaction Volume    : ₱4,549,654,545.00
+  Average Property Price      : ₱5,266,666.67
+  Latest ETL Batch Status     : SUCCESS
+  Latest Batch ID             : BATCH_20261213_LINEAGE_DEMO
+  Latest Transformation Run ID: a269b1db-6b65-42a8-b2ba-ae0c30da85d6
+  Latest Load Run ID          : 1817ed9b-9038-4a0d-83b4-d25c510a80ce
+ETL Monitoring & Data Quality Metrics:
+  Latest Batch ID             : BATCH_20261213_LINEAGE_DEMO
+  Latest Transformation Run ID: a269b1db-6b65-42a8-b2ba-ae0c30da85d6
+  Latest Load Run ID          : 1817ed9b-9038-4a0d-83b4-d25c510a80ce
+  Transformation Status       : SUCCESS
+  Quality Gate Decision       : PASS
+  Load Status                 : SUCCESS
+  Total Load Log Entries      : 8
+  Successful Entries          : 8

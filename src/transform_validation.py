@@ -106,6 +106,9 @@ def validate_dataset(
     def reject(index: int, rule_id: str, reason: str) -> None:
         rejected.setdefault(index, []).append((rule_id, reason))
 
+    # PRESENTATION: STAGE 2 - PRIMARY KEY VALIDATION (V-PK-001)
+    # Ensure every record has a non-null, unique _id. Duplicate identifiers inflate
+    # reporting counts/revenue and cause ambiguous joins; failing rows are marked for quarantine.
     seen: dict[Any, int] = {}
     duplicate_count = 0
     missing_key_count = 0
@@ -124,6 +127,9 @@ def validate_dataset(
                          "Each transformed record must have a unique non-null primary key.",
                          pk_affected == 0, pk_affected, "Critical"))
 
+    # PRESENTATION: STAGE 2 - REQUIRED FIELD VALIDATION (V-REQ-001)
+    # Re-checks required fields during transformation to catch nulls introduced by
+    # direct DB edits, legacy imports, or upstream defects before reporting.
     required_affected = 0
     for field in required_fields:
         field_count = sum(row.get(field) is None for row in rows)
@@ -136,6 +142,8 @@ def validate_dataset(
                          "Configured required fields must not be null.", required_affected == 0,
                          required_affected, "Critical"))
 
+    # PRESENTATION: STAGE 2 - SCHEMA AND DATA TYPE VALIDATION (V-SCHEMA-001)
+    # Verifies the Arrow table schema conforms to the approved Stage 2 physical data types.
     if expected_schema is not None:
         passed = table.schema == expected_schema
         checks.append(_check(RULE_SCHEMA, "schema_and_data_type_conformance", dataset, "schema",
@@ -167,6 +175,9 @@ def validate_dataset(
                              "An explicitly configured validation rule must pass.", failed == 0,
                              failed, "Critical"))
 
+    # PRESENTATION: STAGE 2 - QUARANTINE RECORD PACKAGING & COUNT RECONCILIATION (V-REC-001)
+    # Invalid rows are tagged with quarantine_reason, batch_id, and rule_id for quarantine output,
+    # and input_count == accepted_count + rejected_count is verified.
     rejected_rows = []
     for index, reasons in rejected.items():
         row = dict(rows[index])
@@ -181,6 +192,9 @@ def validate_dataset(
                             len(rejected_rows), tuple(checks)), rejected_rows
 
 
+# PRESENTATION: STAGE 2 - REFERENTIAL INTEGRITY VALIDATION (V-REF-001)
+# Verifies that each transaction's propertyId exists in accepted properties._id and
+# buyerId exists in accepted buyers.userId. Unmatched transactions are marked for quarantine.
 def validate_referential_integrity(
     child: pa.Table, child_dataset: str, child_field: str,
     parent: pa.Table, parent_dataset: str, parent_field: str = "_id",

@@ -1,0 +1,49 @@
+# Genuine Terminal Text Evidence (Isolated Execution — No Live MongoDB)
+# Captured At (UTC): 2026-12-12T12:28:40.567791Z
+# Command: .venv/bin/python -m src.sample_demo --scenario success
+# Exit Code: 0 (Expected: 0)
+========================================================================
+
+
+=== Sample ETL Demonstration: SUCCESS (batch_id=sample-success-batch) ===
+Stage 1 Validation (MongoDB-free sample check):
+  - property_listings: PASSED
+  - buyer_listings: PASSED
+  - transaction_listings: PASSED
+Stage 2 Validation & Quarantine:
+  - property_listings: PASSED (input=3, accepted=3, rejected=0)
+  - buyer_listings: PASSED (input=3, accepted=3, rejected=0)
+  - transaction_listings: PASSED (input=3, accepted=3, rejected=0)
+
+=== ETL DATA QUALITY GATE ===
+Threshold: 0.5%
+
+property_listings:
+  Input: 3
+  Rejected: 0
+  Failure rate: 0.00%
+  Decision: PASS
+
+buyer_listings:
+  Input: 3
+  Rejected: 0
+  Failure rate: 0.00%
+  Decision: PASS
+
+transaction_listings:
+  Input: 3
+  Rejected: 0
+  Failure rate: 0.00%
+  Decision: PASS
+
+BATCH DECISION: PASS
+Reason: All datasets are within the 0.5% failure threshold.
+
+Stage 3 Loading: ALLOWED
+
+Stage 2 B-01 Integration: input=3, integrated=3, quarantined=0, exclusions={'MISSING_BUYER': 0, 'MISSING_PROPERTY': 0, 'MISSING_BUYER_AND_PROPERTY': 0}
+Stage 3 CSV Loading:
+  - LOADED: /home/pogi3/Videos/teraguide-data-pipeline/data/sample_output/success/property_listings.csv
+  - LOADED: /home/pogi3/Videos/teraguide-data-pipeline/data/sample_output/success/buyer_listings.csv
+  - LOADED: /home/pogi3/Videos/teraguide-data-pipeline/data/sample_output/success/transaction_listings.csv
+  - LOADED: /home/pogi3/Videos/teraguide-data-pipeline/data/sample_output/success/integrated_transactions.csv

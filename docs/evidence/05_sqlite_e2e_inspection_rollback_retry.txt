@@ -1,0 +1,65 @@
+# Genuine Terminal Text Evidence — Isolated Stage 1-3 E2E, SQLite Inspection, Rollback & Retry
+# Captured At (UTC): 2026-12-12T12:29:39.413087Z
+# Mode: Isolated temporary directory with mocked MongoDB collections (no live Atlas connection)
+========================================================================
+
+=== ETL DATA QUALITY GATE ===
+Threshold: 0.5%
+
+property_listings:
+  Input: 200
+  Rejected: 0
+  Failure rate: 0.00%
+  Decision: PASS
+
+buyer_listings:
+  Input: 200
+  Rejected: 0
+  Failure rate: 0.00%
+  Decision: PASS
+
+transaction_listings:
+  Input: 200
+  Rejected: 1
+  Failure rate: 0.50%
+  Decision: PASS
+
+BATCH DECISION: PASS
+Reason: All datasets are within the 0.5% failure threshold.
+
+Stage 3 Loading: ALLOWED
+B-01 Reconciliation: input=200, integrated=199, quarantined=1
+
+=== SQLITE TABLE & RECONCILIATION INSPECTION (BATCH-EVIDENCE-001) ===
+Tables: ['buyers', 'integrated_transactions', 'load_log', 'properties', 'rejected_records', 'transactions']
+PRAGMA foreign_keys: 1
+PRAGMA foreign_key_check: []
+  property_listings        | Stage2_Parquet=200 | SQLite(properties             )=200 | CSV=200
+  buyer_listings           | Stage2_Parquet=200 | SQLite(buyers                 )=200 | CSV=200
+  transaction_listings     | Stage2_Parquet=199 | SQLite(transactions           )=199 | CSV=199
+  integrated_transactions  | Stage2_Parquet=199 | SQLite(integrated_transactions)=199 | CSV=199
+  load_log rows=4, rejected_records rows=0
+
+=== FAILURE, ROLLBACK, RETRY, DUPLICATE & FULL-RELOAD EVIDENCE ===
+[Duplicate Batch] REJECTED as expected: Duplicate batch rejected: batch_id='BATCH-EVIDENCE-001' was already loaded with SUCCESS.
+[Rollback] Preserved properties=200; error=SQLite transactional full reload failed and was rolled back: Simulated SQLite crash before COMMIT
+[Retry] Same batch_id='BATCH-EVIDENCE-RETRY' succeeded: committed=True
+[Full Reload] properties=198, PROP-0200 present=0, integrated_transactions cleared=0
+
+=== SQLITE load_log AUDIT TRAIL ===
+  {'log_id': 1, 'batch_id': 'BATCH-EVIDENCE-001', 'table_name': 'properties', 'final_load_status': 'SUCCESS', 'input_record_count': 200, 'loaded_record_count': 200, 'error_type': None}
+  {'log_id': 2, 'batch_id': 'BATCH-EVIDENCE-001', 'table_name': 'buyers', 'final_load_status': 'SUCCESS', 'input_record_count': 200, 'loaded_record_count': 200, 'error_type': None}
+  {'log_id': 3, 'batch_id': 'BATCH-EVIDENCE-001', 'table_name': 'transactions', 'final_load_status': 'SUCCESS', 'input_record_count': 199, 'loaded_record_count': 199, 'error_type': None}
+  {'log_id': 4, 'batch_id': 'BATCH-EVIDENCE-001', 'table_name': 'integrated_transactions', 'final_load_status': 'SUCCESS', 'input_record_count': 199, 'loaded_record_count': 199, 'error_type': None}
+  {'log_id': 5, 'batch_id': 'BATCH-EVIDENCE-001', 'table_name': 'sqlite_batch', 'final_load_status': 'REJECTED', 'input_record_count': 798, 'loaded_record_count': 0, 'error_type': 'DUPLICATE_BATCH_ERROR'}
+  {'log_id': 6, 'batch_id': 'BATCH-EVIDENCE-RETRY', 'table_name': 'sqlite_batch', 'final_load_status': 'FAILED', 'input_record_count': 798, 'loaded_record_count': 0, 'error_type': 'OPERATIONALERROR'}
+  {'log_id': 7, 'batch_id': 'BATCH-EVIDENCE-RETRY', 'table_name': 'properties', 'final_load_status': 'SUCCESS', 'input_record_count': 200, 'loaded_record_count': 200, 'error_type': None}
+  {'log_id': 8, 'batch_id': 'BATCH-EVIDENCE-RETRY', 'table_name': 'buyers', 'final_load_status': 'SUCCESS', 'input_record_count': 200, 'loaded_record_count': 200, 'error_type': None}
+  {'log_id': 9, 'batch_id': 'BATCH-EVIDENCE-RETRY', 'table_name': 'transactions', 'final_load_status': 'SUCCESS', 'input_record_count': 199, 'loaded_record_count': 199, 'error_type': None}
+  {'log_id': 10, 'batch_id': 'BATCH-EVIDENCE-RETRY', 'table_name': 'integrated_transactions', 'final_load_status': 'SUCCESS', 'input_record_count': 199, 'loaded_record_count': 199, 'error_type': None}
+  {'log_id': 11, 'batch_id': 'BATCH-EVIDENCE-002', 'table_name': 'properties', 'final_load_status': 'SUCCESS', 'input_record_count': 198, 'loaded_record_count': 198, 'error_type': None}
+  {'log_id': 12, 'batch_id': 'BATCH-EVIDENCE-002', 'table_name': 'buyers', 'final_load_status': 'SUCCESS', 'input_record_count': 200, 'loaded_record_count': 200, 'error_type': None}
+  {'log_id': 13, 'batch_id': 'BATCH-EVIDENCE-002', 'table_name': 'transactions', 'final_load_status': 'SUCCESS', 'input_record_count': 198, 'loaded_record_count': 198, 'error_type': None}
+
+=== SQLITE rejected_records COUNT ===
+  rejected_records rows: 0 (Stage 2 quarantine files remain separate in data/quarantine/)

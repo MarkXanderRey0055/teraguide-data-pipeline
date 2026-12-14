@@ -17,3 +17,11 @@ data/raw/*.parquet
 data/sample_staging/
 data/sample_output/
 data/dummy_threshold/
+
+# Generated SQLite reporting databases and journal files
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.db-journal

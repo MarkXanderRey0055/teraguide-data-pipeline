@@ -108,6 +108,10 @@ def _require_schema(table: pa.Table, fields: tuple[tuple[str, pa.DataType], ...]
         raise BusinessTransformationError(f"{dataset} schema does not satisfy B-01: {'; '.join(details)}")
 
 
+# PRESENTATION: B-01 - BUYER AND PROPERTY LOOKUP & DETERMINISTIC DEDUPLICATION
+# Builds lookup maps for buyers (keyed by buyers.userId) and properties (keyed by properties._id).
+# Null lookup keys fail safely (NullLookupKeyError). Duplicate keys retain the latest updatedAt,
+# and missing/tied latest timestamps fail safely (DuplicateLookupError) to prevent join fan-out.
 def _deduplicate_lookup(table: pa.Table, dataset: str, key: str) -> tuple[dict[Any, dict[str, Any]], int]:
     rows = table.to_pylist()
     groups: dict[Any, list[dict[str, Any]]] = {}
@@ -237,11 +241,17 @@ def transform_business(
     ), "buyers")
     _require_schema(tables["properties"], tuple((name.removeprefix("property_"), type_) for name, type_ in PROPERTY_FIELDS), "properties")
 
+    # PRESENTATION: B-01 - LOOKUP PREPARATION (buyers.userId & properties._id)
     buyers, buyer_duplicates = _deduplicate_lookup(tables["buyers"], "buyers", "userId")
     properties, property_duplicates = _deduplicate_lookup(tables["properties"], "properties", "_id")
     integrated_rows = []
     quarantine_rows = []
     exclusion_counts = {"MISSING_BUYER": 0, "MISSING_PROPERTY": 0, "MISSING_BUYER_AND_PROPERTY": 0}
+    # PRESENTATION: B-01 - INNER-JOIN TRANSACTION MATCHING & UNMATCHED QUARANTINE
+    # Matches transactions.buyerId -> buyers.userId and transactions.propertyId -> properties._id.
+    # Only fully matched transactions enter integrated_transactions.parquet (Stage 3 loads this
+    # output directly without recomputing joins). Unmatched transactions are isolated with exact
+    # exclusion_reason (MISSING_BUYER, MISSING_PROPERTY, or MISSING_BUYER_AND_PROPERTY).
     for transaction in tables["transactions"].to_pylist():
         buyer = buyers.get(transaction.get("buyerId"))
         property_row = properties.get(transaction.get("propertyId"))
@@ -257,6 +267,8 @@ def transform_business(
         exclusion_counts[reason] += 1
         quarantine_rows.append({**{name: transaction.get(name) for name, _ in TRANSACTION_FIELDS}, "exclusion_reason": reason})
 
+    # PRESENTATION: B-01 - RECONCILIATION CHECK
+    # Verifies Input Transactions == Integrated Transactions + Quarantined Transactions.
     input_count = tables["transactions"].num_rows
     if input_count != len(integrated_rows) + len(quarantine_rows):
         raise BusinessTransformationError("Transaction reconciliation failed.")

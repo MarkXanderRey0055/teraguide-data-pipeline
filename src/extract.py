@@ -55,6 +55,12 @@ def _check(name, expected, actual, affected_count=0, severity="INFO", status=Non
     }
 
 
+# PRESENTATION: STAGE 1 - EXTRACTION VALIDATION
+# Validates extracted MongoDB documents without altering source values:
+# - Expected columns / schema presence (missing columns = CRITICAL; extra columns = WARNING).
+# - Required fields null/missing check (required_fields = CRITICAL).
+# - Primary-key (_id) presence and uniqueness (primary_key = CRITICAL).
+# - Expected Python data types check (data_types = CRITICAL).
 def validate_documents(documents, config):
     """Validate extracted source documents without changing or filtering them."""
     expected_columns = set(config["columns"])
@@ -74,6 +80,8 @@ def validate_documents(documents, config):
         ),
     }
 
+    # PRESENTATION: STAGE 1 - REQUIRED FIELD & NULL VALUE CHECK
+    # Flags any document missing a required field or containing None.
     missing_required = {
         field: sum(field not in doc or doc[field] is None for doc in documents)
         for field in config["required"]
@@ -89,6 +97,8 @@ def validate_documents(documents, config):
         "FAIL" if missing_required else "PASS",
     )
 
+    # PRESENTATION: STAGE 1 - PRIMARY KEY (_id) PRESENCE & UNIQUENESS
+    # Ensures every extracted document has a non-null, unique _id.
     missing_ids = sum("_id" not in doc or doc["_id"] is None for doc in documents)
     ids = [str(doc["_id"]) for doc in documents if doc.get("_id") is not None]
     duplicate_ids = len(ids) - len(set(ids))
@@ -99,6 +109,8 @@ def validate_documents(documents, config):
         "FAIL" if missing_ids or duplicate_ids else "PASS",
     )
 
+    # PRESENTATION: STAGE 1 - PYTHON DATA TYPE VALIDATION
+    # Catches MongoDB type drift (e.g., string stored in numeric price/amount field).
     type_errors = {}
     for field, expected_type in config["columns"].items():
         bad = sum(
@@ -192,6 +204,8 @@ def extract_collection(database, dataset_name, config, run_id, logger):
     operation = "list_collections"
 
     try:
+        # PRESENTATION: STAGE 1 - COLLECTION EXISTENCE CHECK
+        # Verify that the expected MongoDB collection exists before querying.
         if collection_name not in database.list_collection_names():
             raise LookupError(f"Collection '{collection_name}' was not found.")
 
@@ -243,6 +257,9 @@ def extract_collection(database, dataset_name, config, run_id, logger):
         operation = "read_parquet_metadata"
         saved_count = pq.read_metadata(temporary_path).num_rows
 
+        # PRESENTATION: STAGE 1 - SOURCE VS. EXTRACTED COUNT RECONCILIATION & CRITICAL FAILURE HANDLING
+        # Reconcile MongoDB source count, records read, and rows written to temporary Parquet.
+        # If any CRITICAL check fails, mark extraction FAILED and do NOT publish the raw Parquet file.
         checks["collection_exists"] = _check("collection_exists", True, True, 0, "INFO", "PASS")
         checks["parquet_count"] = _check(
             "parquet_record_count", records_read, saved_count,

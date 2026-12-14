@@ -1,0 +1,51 @@
+# Genuine Terminal Text Evidence (Isolated Execution — No Live MongoDB)
+# Captured At (UTC): 2026-12-12T12:28:41.213833Z
+# Command: .venv/bin/python -m src.sample_demo --scenario failed
+# Exit Code: 1 (Expected: 1)
+========================================================================
+
+
+=== Sample ETL Demonstration: FAILED (batch_id=sample-failed-batch) ===
+Stage 1 Validation (MongoDB-free sample check):
+  - property_listings: FAILED (required_fields (actual={'location': 1}); data_types (actual={'price': 1}))
+  - buyer_listings: FAILED (required_fields (actual={'userId': 1}); primary_key (actual={'missing_ids': 0, 'duplicate_ids': 1}))
+  - transaction_listings: PASSED
+Stage 2 Validation & Quarantine:
+  - property_listings: input=2, accepted=0, rejected=2, checks=[required_field_null_check, schema_and_data_type_conformance], quarantine=/home/pogi3/Videos/teraguide-data-pipeline/data/sample_staging/failed/quarantine/sample-failed-batch_property_listings.parquet
+  - buyer_listings: input=3, accepted=1, rejected=2, checks=[primary_key_uniqueness, required_field_null_check], quarantine=/home/pogi3/Videos/teraguide-data-pipeline/data/sample_staging/failed/quarantine/sample-failed-batch_buyer_listings.parquet
+  - transaction_listings: input=3, accepted=0, rejected=3, checks=[referential_integrity, referential_integrity], quarantine=/home/pogi3/Videos/teraguide-data-pipeline/data/sample_staging/failed/quarantine/sample-failed-batch_transaction_listings.parquet
+
+=== ETL DATA QUALITY GATE ===
+Threshold: 0.5%
+
+property_listings:
+  Input: 2
+  Rejected: 2
+  Failure rate: 100.00%
+  Decision: REJECT
+
+buyer_listings:
+  Input: 3
+  Rejected: 2
+  Failure rate: 66.67%
+  Decision: REJECT
+
+transaction_listings:
+  Input: 3
+  Rejected: 3
+  Failure rate: 100.00%
+  Decision: REJECT
+
+BATCH DECISION: REJECT
+Reason: property_listings, buyer_listings, transaction_listings exceeded the 0.5% failure threshold.
+
+Stage 3 Loading: SKIPPED
+
+Stage 2 B-01 Integration: input=3, integrated=0, quarantined=3, exclusions={'MISSING_BUYER': 1, 'MISSING_PROPERTY': 1, 'MISSING_BUYER_AND_PROPERTY': 1}
+  B-01 Quarantine File: /home/pogi3/Videos/teraguide-data-pipeline/data/sample_staging/failed/quarantine/sample-failed-batch_unmatched_transactions.parquet
+  - Quarantined TXN-F001: exclusion_reason=MISSING_BUYER
+  - Quarantined TXN-F002: exclusion_reason=MISSING_PROPERTY
+  - Quarantined TXN-F003: exclusion_reason=MISSING_BUYER_AND_PROPERTY
+Stage 3 CSV Loading:
+  - SKIPPED (batch rejected by 0.5% quality gate)
+Scenario Outcome: FAILED — BATCH REJECTED: property_listings, buyer_listings, transaction_listings exceeded the 0.5% failure threshold. Stage 3 loading skipped.
